@@ -322,6 +322,18 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                 "args": ["-p", "{prompt}", "--output-format", "text"],
                 "timeout": 108000,  # 1800 minutes
             },
+            # Antigravity CLI (agy) headless text-via-stdin provider
+            "agy": {
+                "command": "agy",
+                "args": [
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--input-format",
+                    "text",
+                ],
+                "stdin_mode": "pipe",
+                "timeout": 108000,  # 1800 minutes
+            },
         }
 
     def _expand_env_vars(value: str) -> str:
@@ -438,8 +450,12 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         if prompt_in_args and len(prompt_text) > MAX_ARG_SIZE:
             # Revert to stdin mode for large prompts
             prompt_in_args = False
-            # Remove {prompt} from args and use original args without replacement
-            full_command = [command] + [a for a in args if "{prompt}" not in str(a)]
+            # Remove {prompt} from args while preserving already-substituted {model}
+            full_command = [command] + [
+                processed
+                for orig, processed in zip(args, processed_args)
+                if "{prompt}" not in str(orig)
+            ]
             stdin_mode = "pipe"
 
         # TEA-LLM-004.1: Verbose mode - print output in real-time
@@ -633,6 +649,38 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     }
                 cost_usd = parsed.get("total_cost_usd")
                 model_usage = parsed.get("modelUsage")
+            elif (
+                isinstance(parsed, dict)
+                and "conversation_id" in parsed
+                and "status" in parsed
+                and "response" in parsed
+            ):
+                # Antigravity CLI (`agy --output-format json`) envelope
+                if parsed.get("status") != "SUCCESS":
+                    return {
+                        "error": parsed.get("error")
+                        or f"Shell provider '{shell_provider}' returned status={parsed.get('status')}",
+                        "success": False,
+                    }
+                content = (parsed.get("response") or "").strip()
+                u = parsed.get("usage") or {}
+                if isinstance(u, dict):
+                    input_tokens = u.get("input_tokens") or 0
+                    output_tokens = u.get("output_tokens") or 0
+                    thinking_tokens = u.get("thinking_tokens") or 0
+                    cache_read = u.get("cache_read_tokens") or 0
+                    total_tokens = u.get("total_tokens") or (
+                        input_tokens + output_tokens
+                    )
+                    usage_dict = {
+                        "prompt_tokens": input_tokens,
+                        "completion_tokens": output_tokens,
+                        "total_tokens": total_tokens,
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                        "thinking_tokens": thinking_tokens,
+                        "cache_read_tokens": cache_read,
+                    }
 
             result = {
                 "content": content,

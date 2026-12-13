@@ -48,14 +48,18 @@ description: |
       relatório final lista a pendência e o épico não fecha nem dispara retrospective
       até você revisar. É o modo de "eu faço os ciclos de review manualmente depois".
       `BLOCKED` (blocker crítico declarado pelo reviewer) é fail-closed nos dois modos.
-    dev_model (str, default gpt-5.6-sol / claude-opus-5): modelo de criação/orquestração
-      e do fallback conservador quando auto_model=false ou não há classificação válida
-    dev_harness (str, default codex): harness de criação/dev/fix/finish e agentes de
-      orquestração (codex ou claude). Com claude, auto_model usa a tabela sonnet/opus/fable
-      equivalente à do bmad-epic-waves.js.
-    review_model (str, default claude-opus-5): modelo usado no review das stories
-    review_harness (str, default claude): harness do review (codex ou claude). Passe
-      explicitamente `review_harness:codex` para voltar ao modo totalmente Codex.
+    dev_model (str, default gemini-4-neon-xhigh / claude-opus-5 / gpt-5.6-sol): modelo de
+      criação/orquestração e do fallback conservador quando auto_model=false ou não há
+      classificação válida
+    dev_harness (str, default agy): harness de criação/dev/fix/finish e agentes de
+      orquestração (agy, claude ou codex). Com agy (default), auto_model usa a rota
+      balanceada Gemini 4 (hydrogen-low / hydrogen-medium / carbon-medium / carbon-high /
+      neon-high / neon-xhigh). Com claude, usa sonnet/opus/fable.
+    review_model (str, default claude-opus-5-5-high no agy, claude-opus-5 no claude,
+      gpt-5.6-sol no codex): modelo usado no review das stories
+    review_harness (str, default agy): harness do review (agy, claude ou codex). Por
+      padrão roda `claude-opus-5-5-high` via `agy` (review cross-model usando o segundo
+      pool de quota do `agy`). Passe `review_harness:claude` para usar Claude Code direto.
     run_retrospective (bool, default true)
     flip_epic_status (bool, default true)
     dry_run (bool, default false): só computa e loga o plano de ondas, não executa
@@ -66,12 +70,16 @@ description: |
       de complexidade — as duas pegam carona na leitura que o agente de grafo já faz.
     reprocess_done (bool, default false)
     stop_on_wave_failure (bool, default true)
-    skills_dir (str, opcional): default {repo_path}/.claude/skills
+    skills_dir (str, opcional): default auto-detectado ({repo_path}/.claude/skills,
+      .agent/skills ou .agents/skills)
     auto_model (bool, default true): o agente de grafo classifica complexidade e riscos.
-      No Codex, a rota balanceada é trivial=Luna/low, small=Terra/medium,
-      standard=Terra/high e frontier=Sol/xhigh. No Claude, usa sonnet/medium,
-      opus/high e fable/xhigh conforme a mesma rota. Riscos podem elevar o piso.
-      `false` preserva o fallback conservador do harness escolhido.
+      No AGY (default), a rota balanceada é trivial=gemini-4-hydrogen-low,
+      small=gemini-4-hydrogen-medium, standard=gemini-4-carbon-medium,
+      transversal=gemini-4-carbon-high, high_risk=gemini-4-neon-high e
+      frontier=gemini-4-neon-xhigh (finish em gemini-4-hydrogen-low). No Claude, usa
+      sonnet/medium, opus/high e fable/xhigh. No Codex, Luna/low, Terra/medium-xhigh e
+      Sol/high-xhigh. Riscos podem elevar o piso. `false` preserva o fallback conservador
+      do harness escolhido.
     model_tiers (dict, opcional): remapeia rota efetiva -> nome de shell_provider.
       Rotas: trivial, small, standard, transversal, high_risk, frontier.
     fix_model_tiers (dict, opcional): remapeia rota efetiva -> provider do primeiro fix.
@@ -99,7 +107,7 @@ description: |
 
   Uso:
     tea run examples/workflows/bmad-epic-waves.yaml \
-      --input '{"arg":"epic-10","repo_path":"/home/fabricio/src/licityeasy"}'
+      --input '{"arg":"epic-10","repo_path":"/home/ubuntu/src/licityeasy"}'
     # Só ver o plano:
     tea run examples/workflows/bmad-epic-waves.yaml \
       --input '{"arg":"epic-10","repo_path":"...","dry_run":true}'
@@ -211,6 +219,18 @@ state_schema:
 
 settings:
   shell_providers:
+    agy:
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "{model}"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
     codex:
       command: codex
       args:
@@ -381,6 +401,15 @@ nodes:
       print(f"Épico {epic_key} (\"{epic_label}\"): {len(stories)} stories, {len(candidates)} candidatas, {len(missing)} sem arquivo. branch={target_branch} suite={test_command or '(nenhuma)'}")
       raw_auto_model = state.get("auto_model")
       auto_model = True if raw_auto_model is None else bool(raw_auto_model)
+      skills_dir = state.get("skills_dir")
+      if not skills_dir:
+          for _rel in (".claude/skills", ".agent/skills", ".agents/skills"):
+              _cand = os.path.join(repo, _rel)
+              if os.path.isdir(_cand):
+                  skills_dir = _cand
+                  break
+          if not skills_dir:
+              skills_dir = os.path.join(repo, ".claude/skills")
       return {
           "epic_num": epic_num, "epic_key": epic_key, "epic_label": epic_label,
           "multi_epic": multi_epic, "epic_nums": epic_nums, "epic_keys": epic_keys,
@@ -388,7 +417,7 @@ nodes:
           "test_command": test_command, "target_branch": target_branch,
           "implementation_artifacts_dir": impl_artifacts, "sprint_status_path": sprint_status_path,
           "stories": stories, "candidates": candidates, "missing_files": missing,
-          "skills_dir": state.get("skills_dir") or os.path.join(repo, ".claude/skills"),
+          "skills_dir": skills_dir,
           "story_keys_filter": state.get("story_keys") or [],
           "auto_model": auto_model,
           "_skip_prep": skip_prep,
@@ -421,8 +450,8 @@ nodes:
       communication_language: "{{ state.communication_language }}"
       document_output_language: "{{ state.document_output_language }}"
       user_name: "{{ state.user_name }}"
-      dev_model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
-      dev_harness: "{{ state.dev_harness | default('codex', true) }}"
+      dev_model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      dev_harness: "{{ state.dev_harness | default('agy', true) }}"
     output: prep_create_results
     fan_in: prep_lock
 
@@ -470,8 +499,8 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else 'codex' }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 1800
       messages:
         - role: user
@@ -655,8 +684,8 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else 'codex' }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
       messages:
         - role: user
@@ -810,7 +839,7 @@ nodes:
               deps_raw.setdefault(e["to"], []).append(e["from"])
       else:
           print("args.deps fornecido — isto pula TAMBÉM a detecção de bloqueio cross-épico"
-                + (" e as classificações de complexidade/risco (todas as stories caem no provider conservador Sol/xhigh)." if auto_model else "."))
+                + (" e as classificações de complexidade/risco (todas as stories caem no provider conservador do harness)." if auto_model else "."))
 
       # ---- Port do computeWaves() ----
       def resolve(raw, origin=""):
@@ -884,11 +913,26 @@ nodes:
           print("Nenhuma story despachável nesta rodada (todas bloqueadas ou nada pendente).")
 
       # ---- Complexidade + riscos -> rota efetiva -> providers -----------------
-      dev_harness = str(state.get("dev_harness") or "codex").strip().lower()
-      if dev_harness not in {"codex", "claude"}:
-          raise ValueError(f"dev_harness inválido: {dev_harness!r}; use 'codex' ou 'claude'")
+      dev_harness = str(state.get("dev_harness") or "agy").strip().lower()
+      if dev_harness not in {"agy", "claude", "codex"}:
+          raise ValueError(f"dev_harness inválido: {dev_harness!r}; use 'agy', 'claude' ou 'codex'")
       ROUTE_ORDER = ["trivial", "small", "standard", "transversal", "high_risk", "frontier"]
       BASE_TIERS = {"trivial", "small", "standard", "frontier"}
+      DEFAULT_DEV_MODELS = {
+          "agy": "gemini-4-neon-xhigh",
+          "claude": "claude-opus-5",
+          "codex": "gpt-5.6-sol",
+      }
+      DEFAULT_REVIEW_MODELS = {
+          "agy": "claude-opus-5-5-high",
+          "claude": "claude-opus-5",
+          "codex": "gpt-5.6-sol",
+      }
+      AGY_TIER_PROVIDERS = {
+          "trivial": "agy_trivial", "small": "agy_small",
+          "standard": "agy_standard", "transversal": "agy_transversal",
+          "high_risk": "agy_high_risk", "frontier": "agy_frontier",
+      }
       CODEX_TIER_PROVIDERS = {
           "trivial": "codex_trivial", "small": "codex_small",
           "standard": "codex_standard", "transversal": "codex_transversal",
@@ -898,6 +942,19 @@ nodes:
           "trivial": "claude_trivial", "small": "claude_small",
           "standard": "claude_standard", "transversal": "claude_transversal",
           "high_risk": "claude_high_risk", "frontier": "claude_frontier",
+      }
+      TIER_PROVIDERS_BY_HARNESS = {
+          "agy": AGY_TIER_PROVIDERS,
+          "claude": CLAUDE_TIER_PROVIDERS,
+          "codex": CODEX_TIER_PROVIDERS,
+      }
+      AGY_FIX_PROVIDERS = {
+          "trivial": "agy_small",        # hydrogen-low -> hydrogen-medium
+          "small": "agy_standard",       # hydrogen-medium -> carbon-medium
+          "standard": "agy_high_risk",   # carbon-medium -> neon-high
+          "transversal": "agy_frontier", # carbon-high -> neon-xhigh
+          "high_risk": "agy_frontier",   # neon-high -> neon-xhigh
+          "frontier": "agy_frontier",    # neon-xhigh -> neon-xhigh
       }
       CODEX_FIX_PROVIDERS = {
           "trivial": "codex_small",       # Luna/low -> Terra/medium
@@ -912,11 +969,33 @@ nodes:
           "standard": "claude_high_risk", "transversal": "claude_frontier",
           "high_risk": "claude_frontier", "frontier": "claude_frontier",
       }
-      ROUTE_LABELS = {
-          "trivial": "gpt-5.6-luna/low", "small": "gpt-5.6-terra/medium",
-          "standard": "gpt-5.6-terra/high", "transversal": "gpt-5.6-terra/xhigh",
-          "high_risk": "gpt-5.6-sol/high", "frontier": "gpt-5.6-sol/xhigh",
+      FIX_PROVIDERS_BY_HARNESS = {
+          "agy": AGY_FIX_PROVIDERS,
+          "claude": CLAUDE_FIX_PROVIDERS,
+          "codex": CODEX_FIX_PROVIDERS,
       }
+      ROUTE_LABELS_BY_HARNESS = {
+          "agy": {
+              "trivial": "gemini-4-hydrogen-low", "small": "gemini-4-hydrogen-medium",
+              "standard": "gemini-4-carbon-medium", "transversal": "gemini-4-carbon-high",
+              "high_risk": "gemini-4-neon-high", "frontier": "gemini-4-neon-xhigh",
+          },
+          "claude": {
+              "trivial": "claude-sonnet-5", "small": "claude-sonnet-5/medium",
+              "standard": "claude-opus-5/high", "transversal": "claude-opus-5/xhigh",
+              "high_risk": "claude-opus-5/high", "frontier": "claude-fable-5/xhigh",
+          },
+          "codex": {
+              "trivial": "gpt-5.6-luna/low", "small": "gpt-5.6-terra/medium",
+              "standard": "gpt-5.6-terra/high", "transversal": "gpt-5.6-terra/xhigh",
+              "high_risk": "gpt-5.6-sol/high", "frontier": "gpt-5.6-sol/xhigh",
+          },
+      }
+      ROUTE_LABELS = ROUTE_LABELS_BY_HARNESS[dev_harness]
+      dev_model = state.get("dev_model") or DEFAULT_DEV_MODELS[dev_harness]
+      default_dev_provider = dev_harness
+      default_frontier_provider = f"{dev_harness}_frontier"
+      default_finish_provider = f"{dev_harness}_finish"
       ALLOWED_RISKS = {
           "public_contract", "schema_or_migration", "concurrency", "idempotency",
           "distributed_consistency", "architecture", "security_or_auth",
@@ -960,9 +1039,9 @@ nodes:
       test_design_mode = str(state.get("test_design") or "auto").strip().lower()
       if test_design_mode not in {"auto", "off", "force"}:
           raise ValueError(f"test_design inválido: {test_design_mode!r}; use 'auto', 'off' ou 'force'")
-      tier_providers = dict(CLAUDE_TIER_PROVIDERS if dev_harness == "claude" else CODEX_TIER_PROVIDERS)
+      tier_providers = dict(TIER_PROVIDERS_BY_HARNESS[dev_harness])
       tier_providers.update(state.get("model_tiers") or {})
-      fix_tier_providers = dict(CLAUDE_FIX_PROVIDERS if dev_harness == "claude" else CODEX_FIX_PROVIDERS)
+      fix_tier_providers = dict(FIX_PROVIDERS_BY_HARNESS[dev_harness])
       fix_tier_providers.update(state.get("fix_model_tiers") or {})
       story_tiers = {}
       story_risk_flags = {}
@@ -1031,7 +1110,7 @@ nodes:
                         f"fix={fix_tier_providers[route]}{promoted} — {rationale_by_key.get(k, '')[:100]}")
           unclassified = [k for k in keys if k not in story_tiers]
           if unclassified:
-              print(f"⚠️  {len(unclassified)} story(ies) sem classificação — provider conservador Sol/xhigh: {', '.join(unclassified)}")
+              print(f"⚠️  {len(unclassified)} story(ies) sem classificação — provider conservador {default_dev_provider} ({dev_model}): {', '.join(unclassified)}")
 
       # ---- Gate de test-design: decide o esforço de desenho de teste POR STORY.
       # Roda fora do `if auto_model` de propósito: sem classificação o gate ainda
@@ -1116,19 +1195,37 @@ nodes:
       # Cada story roda num git worktree isolado (branch story/<key> a partir de target_branch);
       # o subgraph bmad-story-cycle.yaml com in_worktree=true commita no branch da worktree e
       # NÃO toca no sprint-status (deixa pro merge serial em merge_worktrees).
-      import tempfile, subprocess
+      import shutil as _shutil, sys as _sys, tempfile, subprocess
       repo = state.get("repo_path", ".")
       repo_abs = os.path.realpath(repo)
       target_branch = state.get("target_branch", "main")
       # binário tea absoluto (evita PATH shadowing dentro das tmux windows do DOT)
-      tea_bin = os.environ.get("TEA_BIN") or "/home/fabricio/src/the_edge_agent/.venv/bin/tea"
+      _venv_tea = os.path.join(os.path.dirname(_sys.executable), "tea")
+      tea_bin = (
+          state.get("tea_bin")
+          or os.environ.get("TEA_BIN")
+          or (_venv_tea if os.path.isfile(_venv_tea) and os.access(_venv_tea, os.X_OK) else None)
+          or _shutil.which("tea")
+          or "/home/ubuntu/src/the_edge_agent/.venv/bin/tea"
+      )
       # subgraph_path DEVE ser absoluto: o run_waves chama `tea --from-dot` com cwd=repo_path
       # (licityeasy), onde `examples/workflows/` não existe. Deriva do tea_bin (venv/bin -> repo).
       _tea_home = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(tea_bin))))
-      subgraph_path = state.get("subgraph_path") or os.path.join(_tea_home, "examples", "workflows", "bmad-story-cycle.yaml")
+      _default_subgraph = os.path.join(_tea_home, "examples", "workflows", "bmad-story-cycle.yaml")
+      if not os.path.isfile(_default_subgraph):
+          _default_subgraph = "/home/ubuntu/src/the_edge_agent/examples/workflows/bmad-story-cycle.yaml"
+      subgraph_path = state.get("subgraph_path") or _default_subgraph
       if not os.path.isabs(subgraph_path):
           subgraph_path = os.path.join(_tea_home, subgraph_path)
-      skills_dir = state.get("skills_dir") or os.path.join(repo_abs, ".claude/skills")
+      skills_dir = state.get("skills_dir")
+      if not skills_dir:
+          for _rel in (".claude/skills", ".agent/skills", ".agents/skills"):
+              _cand = os.path.join(repo_abs, _rel)
+              if os.path.isdir(_cand):
+                  skills_dir = _cand
+                  break
+          if not skills_dir:
+              skills_dir = os.path.join(repo_abs, ".claude/skills")
       impl_dir = state.get("implementation_artifacts_dir", "_bmad-output/implementation-artifacts")
       # Worktrees em /tmp (não sujam o repo). Dir base por epic_key p/ isolamento entre runs.
       # Em dry_run NÃO cria worktrees (efeito colateral) — o DOT aponta pro repo principal.
@@ -1222,15 +1319,11 @@ nodes:
           print("DRY_RUN: worktrees NÃO criadas (DOT aponta pro repo principal).")
       # common: payload do subgraph. repo_path = path da worktree (git opera ali);
       # skills_dir = repo principal (a worktree nao tem .claude/skills). Em dry_run, repo principal.
-      review_harness = str(state.get("review_harness") or "claude").strip().lower()
-      if review_harness not in {"codex", "claude"}:
-          raise ValueError(f"review_harness inválido: {review_harness!r}; use 'codex' ou 'claude'")
-      review_provider = state.get("review_provider") or (
-          "claude_review" if review_harness == "claude" else "codex_review"
-      )
-      review_model = state.get("review_model") or (
-          "claude-opus-5" if review_harness == "claude" else "gpt-5.6-sol"
-      )
+      review_harness = str(state.get("review_harness") or "agy").strip().lower()
+      if review_harness not in {"agy", "claude", "codex"}:
+          raise ValueError(f"review_harness inválido: {review_harness!r}; use 'agy', 'claude' ou 'codex'")
+      review_provider = state.get("review_provider") or f"{review_harness}_review"
+      review_model = state.get("review_model") or DEFAULT_REVIEW_MODELS[review_harness]
       # Ciclos de review + política de handoff. A normalização real (incluindo o default
       # derivado) mora no story-cycle, que é quem roda o ciclo; aqui só validamos cedo,
       # para não descobrir um valor inválido depois de N worktrees criadas, e para o
@@ -1255,7 +1348,7 @@ nodes:
           "communication_language": state.get("communication_language", "Português"),
           "document_output_language": state.get("document_output_language", "Português"),
           "user_name": state.get("user_name", "Fabrício"),
-          "dev_model": state.get("dev_model") or ("claude-opus-5" if dev_harness == "claude" else "gpt-5.6-sol"),
+          "dev_model": dev_model,
           "dev_harness": dev_harness,
           "review_model": review_model,
           "review_harness": review_harness,
@@ -1295,12 +1388,12 @@ nodes:
               "story_key": k, "title": c.get("title", k),
               "story_path": _story_rel(k),
               # Sem rota (auto_model off, graph bypass ou classificação ausente) cai no
-              # provider conservador configurável `codex` (default Sol/xhigh).
-              "dev_provider": tier_providers.get(route, "claude" if dev_harness == "claude" else "codex") if route else ("claude" if dev_harness == "claude" else "codex"),
-              "fix_provider": fix_tier_providers.get(route, "claude_frontier" if dev_harness == "claude" else "codex_frontier") if route else ("claude_frontier" if dev_harness == "claude" else "codex_frontier"),
-              "frontier_provider": "claude_frontier" if dev_harness == "claude" else "codex_frontier",
+              # provider conservador configurável do harness (default agy -> gemini-4-neon-xhigh).
+              "dev_provider": tier_providers.get(route, default_dev_provider) if route else default_dev_provider,
+              "fix_provider": fix_tier_providers.get(route, default_frontier_provider) if route else default_frontier_provider,
+              "frontier_provider": default_frontier_provider,
               "review_provider": review_provider,
-              "finish_provider": "claude_finish" if dev_harness == "claude" else "codex_finish",
+              "finish_provider": default_finish_provider,
               "story_tier": tier or "",
               "story_route": route or "",
               "story_risk_flags": story_risk_flags.get(k) or [],
@@ -1388,10 +1481,10 @@ nodes:
                   t = story_tiers.get(k)
                   r = story_routes.get(k)
                   print(f"  {k}: tier={t or '(nenhum)'} risks={story_risk_flags.get(k) or ['none']} "
-                        f"route={r or 'conservative'} model={ROUTE_LABELS.get(r, 'gpt-5.6-sol/xhigh')} "
-                        f"dev={tier_providers.get(r, 'claude' if dev_harness == 'claude' else 'codex') if r else ('claude' if dev_harness == 'claude' else 'codex')} "
-                        f"fix={fix_tier_providers.get(r, 'claude_frontier' if dev_harness == 'claude' else 'codex_frontier') if r else ('claude_frontier' if dev_harness == 'claude' else 'codex_frontier')} "
-                        f"review={review_provider} finish=codex_finish "
+                        f"route={r or 'conservative'} model={ROUTE_LABELS.get(r, dev_model)} "
+                        f"dev={tier_providers.get(r, default_dev_provider) if r else default_dev_provider} "
+                        f"fix={fix_tier_providers.get(r, default_frontier_provider) if r else default_frontier_provider} "
+                        f"review={review_provider}({review_model}) finish={default_finish_provider} "
                         f"test={story_test_levels.get(k, 'skip')}")
           return dict(common_out, final_status="dry_run", waves=[[k for k in w] for w in waves],
                       dot_path=dot_path, worktree_base=wt_base)
@@ -1412,12 +1505,19 @@ nodes:
   - name: run_waves
     description: Executa as stories em ondas via DOT nativo (tea run --from-dot)
     run: |
-      import os, subprocess, re
+      import os, shutil, subprocess, sys, re
       dot_path = state.get("dot_path")
       if not dot_path or not os.path.isfile(dot_path):
           print("run_waves: dot_path ausente — pulando (nada para executar)")
           return {"run_waves_results": {"rc": 0, "stdout": "", "succeeded": [], "all_ok": True, "skipped": True}}
-      tea_bin = os.environ.get("TEA_BIN") or "/home/fabricio/src/the_edge_agent/.venv/bin/tea"
+      _venv_tea = os.path.join(os.path.dirname(sys.executable), "tea")
+      tea_bin = (
+          state.get("tea_bin")
+          or os.environ.get("TEA_BIN")
+          or (_venv_tea if os.path.isfile(_venv_tea) and os.access(_venv_tea, os.X_OK) else None)
+          or shutil.which("tea")
+          or "/home/ubuntu/src/the_edge_agent/.venv/bin/tea"
+      )
       epic_key = state.get("epic_key", "epic")
       session_name = str(epic_key)  # sem prefixo: epic_key já é "epic-8"/"epics-all"
       max_parallel = int(state.get("dot_max_parallel", 4))
@@ -1570,8 +1670,10 @@ nodes:
                       if receipt_path.exists():
                           receipt_path.rename(archive / receipt_path.name)
           payloads[k] = payload
-          payload["dev_provider"] = providers.get(p["to_tier"], "codex")
-          payload["fix_provider"] = fix_providers.get(p["to_tier"], "codex_frontier")
+          _dh = str(state.get("dev_harness") or payload.get("dev_harness") or "agy").strip().lower()
+          _fb = _dh if _dh in ("agy", "claude", "codex") else "agy"
+          payload["dev_provider"] = providers.get(p["to_tier"], _fb)
+          payload["fix_provider"] = fix_providers.get(p["to_tier"], f"{_fb}_frontier")
           payload["story_route"] = p["to_tier"]
           cmd = (f"cd {wt['path']} && {state.get('tea_bin')} run {state.get('subgraph_path')}"
                  f" --input '{json.dumps(payload)}'"
@@ -1790,8 +1892,8 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else 'codex' }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
       messages:
         - role: user
@@ -2137,8 +2239,8 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else 'codex' }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
       messages:
         - role: user

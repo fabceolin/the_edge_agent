@@ -37,6 +37,18 @@ state_schema:
 
 settings:
   shell_providers:
+    agy:
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "{model}"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
     codex:
       command: codex
       args:
@@ -62,8 +74,8 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else 'codex' }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 108000
       messages:
         - role: user

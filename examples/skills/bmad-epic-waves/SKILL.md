@@ -11,7 +11,7 @@ Use the TEA workflow at `/home/ubuntu/src/the_edge_agent/examples/workflows/bmad
 
 Before any mutating run:
 
-1. Resolve the absolute target repository path and inspect `git status -sb`, `git worktree list`, and active `tea run`/Codex processes.
+1. Resolve the absolute target repository path and inspect `git status -sb`, `git worktree list`, and active `tea run`/`agy`/`claude` processes.
 2. Check for an active `.claude/.bmad-epic-waves.lock` or another workflow using the same repository. Do not start a second mutating run while one is active.
 3. Run a dry plan first for a new or multi-epic request. Report the candidate stories, missing story files, dependency waves, and explicit blockers.
 4. Preserve unrelated user changes. Do not reset, stash, delete worktrees, or resolve conflicts manually unless the workflow or the user explicitly authorizes that exact action.
@@ -75,8 +75,10 @@ Useful controls:
 - `stop_after_prep`: create missing story files and stop before implementation.
 - `auto_create_stories`: disable only when every candidate story file already exists.
 - `auto_model`: defaults to `true`; classifies complexity plus risk and applies the balanced routing policy below. Set `false` for the conservative single-model path.
-- `dev_model`: model used by story creation, graph/orchestration and the conservative fallback; default is `gpt-5.6-sol`. Classified story routes use their explicit policy models.
-- `review_model`: model used for adversarial review; default is `gpt-5.6-sol` and effort remains `xhigh`.
+- `dev_harness`: CLI/harness for story creation, development, fixes, finish and LLM orchestration; `agy` (default), `claude`, or `codex`.
+- `dev_model`: model used by story creation, graph/orchestration and the conservative fallback; defaults to `gemini-4-neon-xhigh` (`agy`), `claude-opus-5` (`claude`), or `gpt-5.6-sol` (`codex`). Classified story routes use their explicit policy models.
+- `review_harness`: CLI/harness for adversarial review; `agy` (default), `claude`, or `codex`.
+- `review_model`: model used for adversarial review; defaults to `claude-opus-5-5-high` (`agy` — cross-model using the separate Claude/GPT quota pool), `claude-opus-5` (`claude`), or `gpt-5.6-sol` (`codex`).
 - `model_tiers`: optional mapping from an effective route to a named shell provider in `bmad-story-cycle.yaml`.
 - `fix_model_tiers`: optional mapping from an effective route to the provider used by the first promoted fix.
 - `dot_max_parallel`: maximum number of stories concurrently executed within each dependency wave; default is `4`.
@@ -91,31 +93,59 @@ Useful controls:
 - `reprocess_done`: normally false; enable only for intentional reprocessing.
 - `story_keys`: restrict a controlled pilot to named stories when supported by the workflow.
 
-Default balanced routing preserves a stronger reviewer:
+Default balanced routing (`dev_harness:"agy"`, `review_harness:"agy"`) preserves a stronger cross-model reviewer:
 
-| Effective route | Development | First normal fix |
+| Effective route | Development (`agy`) | First normal fix (`agy`) |
 |---|---|---|
-| `trivial` | GPT-5.6 Luna / low | Terra / medium |
-| `small` | GPT-5.6 Terra / medium | Terra / high |
-| `standard` | GPT-5.6 Terra / high | Sol / high |
-| `transversal` | GPT-5.6 Terra / xhigh | Sol / xhigh |
-| `high_risk` | GPT-5.6 Sol / high | Sol / xhigh |
-| `frontier` | GPT-5.6 Sol / xhigh | Sol / xhigh |
+| `trivial` | `gemini-4-hydrogen-low` | `gemini-4-hydrogen-medium` |
+| `small` | `gemini-4-hydrogen-medium` | `gemini-4-carbon-medium` |
+| `standard` | `gemini-4-carbon-medium` | `gemini-4-neon-high` |
+| `transversal` | `gemini-4-carbon-high` | `gemini-4-neon-xhigh` |
+| `high_risk` | `gemini-4-neon-high` | `gemini-4-neon-xhigh` |
+| `frontier` | `gemini-4-neon-xhigh` | `gemini-4-neon-xhigh` |
 
-The reviewer remains `review_model`/xhigh (Sol/xhigh by default). A structural finding or a second
-`CHANGES_REQUESTED` forces the fix to Sol/xhigh. Non-approved stories skip the finish LLM; approved
-stories use Luna/low to execute the existing test/commit/status protocol. Missing classifications,
-explicit `deps`, malformed risk flags, and `auto_model:false` fail safe to the conservative
-`dev_model`/xhigh route.
+The reviewer defaults to `claude-opus-5-5-high` via `agy` (separate Claude/GPT quota pool and cross-model review). Pass `"review_harness":"claude"` to run the reviewer in Claude Code CLI directly, or `"dev_harness":"claude"` to run development in Claude Code CLI (`sonnet`/`opus`/`fable`). A structural finding or a second `CHANGES_REQUESTED` forces the fix to `frontier` (`gemini-4-neon-xhigh` on `agy`). Non-approved stories skip the finish LLM; approved stories use `agy_finish` (`gemini-4-hydrogen-low`) to execute the existing test/commit/status protocol. Missing classifications, explicit `deps`, malformed risk flags, and `auto_model:false` fail safe to the conservative `dev_model` route (`gemini-4-neon-xhigh` on `agy`).
 
-To force the former single-model behavior:
+Common harness presets:
+
+1. Default — AGY Gemini 4 balanced dev + AGY Claude Opus 5.5 review:
 
 ```bash
 TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
 TEA_SHELL_VERBOSE=1 \
 /home/ubuntu/src/the_edge_agent/.venv/bin/tea run -vvv \
   /home/ubuntu/src/the_edge_agent/examples/workflows/bmad-epic-waves.yaml \
-  --input '{"arg":"all","repo_path":"/home/ubuntu/src/licityeasy","auto_model":false,"dev_model":"gpt-5.6-sol","review_model":"gpt-5.6-sol","dot_max_parallel":4}'
+  --input '{"arg":"epic-30","repo_path":"/home/ubuntu/src/licityeasy"}'
+```
+
+2. AGY dev + Claude Code CLI review:
+
+```bash
+TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
+TEA_SHELL_VERBOSE=1 \
+/home/ubuntu/src/the_edge_agent/.venv/bin/tea run -vvv \
+  /home/ubuntu/src/the_edge_agent/examples/workflows/bmad-epic-waves.yaml \
+  --input '{"arg":"epic-30","repo_path":"/home/ubuntu/src/licityeasy","dev_harness":"agy","review_harness":"claude"}'
+```
+
+3. Everything in Claude Code CLI:
+
+```bash
+TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
+TEA_SHELL_VERBOSE=1 \
+/home/ubuntu/src/the_edge_agent/.venv/bin/tea run -vvv \
+  /home/ubuntu/src/the_edge_agent/examples/workflows/bmad-epic-waves.yaml \
+  --input '{"arg":"epic-30","repo_path":"/home/ubuntu/src/licityeasy","dev_harness":"claude","review_harness":"claude"}'
+```
+
+4. Force single-model conservative AGY behavior (`gemini-4-neon-xhigh`):
+
+```bash
+TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
+TEA_SHELL_VERBOSE=1 \
+/home/ubuntu/src/the_edge_agent/.venv/bin/tea run -vvv \
+  /home/ubuntu/src/the_edge_agent/examples/workflows/bmad-epic-waves.yaml \
+  --input '{"arg":"all","repo_path":"/home/ubuntu/src/licityeasy","auto_model":false,"dev_harness":"agy","dev_model":"gemini-4-neon-xhigh","review_harness":"agy","review_model":"claude-opus-5-5-high","dot_max_parallel":4}'
 ```
 
 Inspect the dry-plan model lines before execution: they include base tier, risk flags, effective
