@@ -44,12 +44,12 @@ description: |
     review_handoff (str, "block"|"manual"; default derivado de max_review_cycles),
     base_sha (str, optional): frozen Git commit ID; worktrees require it unless a prepare receipt provides the base,
     receipts_dir (str, opcional): diretório FORA da worktree para gravar o recibo JSON do desfecho da story,
-    dev_provider (str, default "codex"), fix_provider (str, opcional; default dev_provider),
+    dev_provider (str, default "agy"), fix_provider (str, opcional; default dev_provider),
     frontier_provider (str, opcional; default dev_provider),
-    dev_harness (str, default "codex", supported: "codex" or "claude"),
-    review_harness (str, default "claude", supported: "codex" or "claude"),
+    dev_harness (str, default "agy", supported: "agy", "claude", or "codex"),
+    review_harness (str, default "agy", supported: "agy", "claude", or "codex"),
     review_provider (str, optional override; default is derived from review_harness),
-    finish_provider (str, default "codex"),
+    finish_provider (str, default derived from dev_harness, e.g. "agy_finish"),
     story_tier (str, complexidade), story_route (str, rota efetiva após riscos),
     story_risk_flags (list)
 
@@ -126,6 +126,105 @@ settings:
   # O review respeita review_model, mas nunca cai de xhigh. As rotas automáticas abaixo
   # são deliberadamente fixas para que o plano seja reproduzível e auditável.
   shell_providers:
+    agy: &agy_model
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "{model}"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
+    # Cross-model adversarial reviewer inside agy: default review_model=claude-opus-5-5-high
+    # (uses the separate Claude/GPT quota pool in agy alongside Gemini 4 dev tiers).
+    agy_review: *agy_model
+    agy_trivial:
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "gemini-4-hydrogen-low"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
+    agy_small:
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "gemini-4-hydrogen-medium"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
+    agy_standard:
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "gemini-4-carbon-medium"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
+    agy_transversal:
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "gemini-4-carbon-high"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
+    agy_high_risk:
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "gemini-4-neon-high"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
+    agy_frontier:
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "gemini-4-neon-xhigh"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
+    agy_finish:
+      command: agy
+      args:
+        - "--dangerously-skip-permissions"
+        - "--disable-slash-commands"
+        - "--input-format"
+        - "text"
+        - "--model"
+        - "gemini-4-hydrogen-low"
+      stdin_mode: pipe
+      verbose: true
+      timeout: 108000
     codex: &codex_xhigh
       command: codex
       args:
@@ -378,8 +477,8 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else 'codex' }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 108000
       messages:
         - role: user
@@ -429,9 +528,9 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      # Rota efetiva escolhida pelo epic-waves. Vazio = fallback conservador xhigh.
-      shell_provider: "{{ state.dev_provider | default('claude' if state.dev_harness == 'claude' else 'codex', true) }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+      # Rota efetiva escolhida pelo epic-waves. Vazio = fallback conservador do harness.
+      shell_provider: "{{ state.dev_provider | default('claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy'), true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 7200
       messages:
         - role: user
@@ -523,14 +622,14 @@ nodes:
   # 2. REVIEW (loop dev→review→fix)
   # ============================================================================
   - name: code_review
-    description: Review adversarial autônomo (Claude Code por default), imprime FINAL_STATUS + ACTION_ITEMS
+    description: Review adversarial autônomo (agy com claude-opus-5-5-high por default), imprime FINAL_STATUS + ACTION_ITEMS
     uses: llm.call
     with:
       provider: shell
       # Nunca cai de esforço junto com o dev: uma story `trivial` roda o dev em low e
       # continua sendo revisada no topo.
-      shell_provider: "{{ state.review_provider | default('claude_review' if state.review_harness != 'codex' else 'codex_review', true) }}"
-      model: "{{ state.review_model | default('claude-opus-5' if state.review_harness != 'codex' else 'gpt-5.6-sol') }}"
+      shell_provider: "{{ state.review_provider | default('claude_review' if state.review_harness == 'claude' else ('codex_review' if state.review_harness == 'codex' else 'agy_review'), true) }}"
+      model: "{{ state.review_model or ('claude-opus-5' if state.review_harness == 'claude' else ('gpt-5.6-sol' if state.review_harness == 'codex' else 'claude-opus-5-5-high')) }}"
       timeout: 3600
       messages:
         - role: user
@@ -626,16 +725,18 @@ nodes:
 
       # O primeiro CHANGES_REQUESTED já prova um blind spot da rota inicial: o fix nunca
       # repete no mesmo provider fraco. Findings estruturais ou uma segunda reprovação
-      # pulam direto para Sol/xhigh. Marcador ausente usa PROMOTE (seguro e compatível).
+      # pulam direto para frontier. Marcador ausente usa PROMOTE (seguro e compatível).
+      _dh = str(state.get("dev_harness") or "agy").strip().lower()
+      _default_provider = _dh if _dh in ("agy", "claude", "codex") else "agy"
       fix_escalation = "NONE"
       active_fix_provider = state.get("active_fix_provider") or ""
       if review_status == "CHANGES_REQUESTED":
           fix_escalation = requested_escalation if requested_escalation in ("PROMOTE", "FRONTIER") else "PROMOTE"
           if fix_escalation == "FRONTIER" or attempt >= 2:
-              active_fix_provider = state.get("frontier_provider") or state.get("dev_provider") or "codex"
+              active_fix_provider = state.get("frontier_provider") or state.get("dev_provider") or _default_provider
               fix_escalation = "FRONTIER"
           else:
-              active_fix_provider = state.get("fix_provider") or state.get("dev_provider") or "codex"
+              active_fix_provider = state.get("fix_provider") or state.get("dev_provider") or _default_provider
 
       # Ciclos esgotados. NÃO existe aqui o "review de confirmação" do JS: o laço deste
       # subgraph é dev -> review -> fix -> review, ou seja, sempre TERMINA num review, e o
@@ -686,8 +787,8 @@ nodes:
     with:
       provider: shell
       # O primeiro review já promove; finding estrutural ou segunda reprovação usa frontier.
-      shell_provider: "{{ state.active_fix_provider | default('claude' if state.dev_harness == 'claude' else 'codex', true) }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+      shell_provider: "{{ state.active_fix_provider | default('claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy'), true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
       messages:
         - role: user
@@ -727,8 +828,8 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ state.finish_provider | default('claude_finish' if state.dev_harness == 'claude' else 'codex', true) }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+      shell_provider: "{{ state.finish_provider | default('claude_finish' if state.dev_harness == 'claude' else ('codex_finish' if state.dev_harness == 'codex' else 'agy_finish'), true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 1800
       messages:
         - role: user
@@ -774,7 +875,9 @@ nodes:
           final = "incomplete"
       tier = state.get("story_tier") or "-"
       route = state.get("story_route") or tier
-      print(f"Story {state.get('story_key')}: final_status={final} (review={status}, tier={tier}, route={route}, dev={state.get('dev_provider') or 'codex'}, last_fix={state.get('active_fix_provider') or '-'})")
+      _dh = str(state.get("dev_harness") or "agy").strip().lower()
+      _default_dev = _dh if _dh in ("agy", "claude", "codex") else "agy"
+      print(f"Story {state.get('story_key')}: final_status={final} (review={status}, tier={tier}, route={route}, dev={state.get('dev_provider') or _default_dev}, last_fix={state.get('active_fix_provider') or '-'})")
       if state.get("verification_incomplete"):
           print("⚠️  esta story passou por VERIFICATION_INCOMPLETE — confira no Dev Agent Record se a verificação foi concluída depois.")
       if final == "manual_review":

@@ -305,6 +305,123 @@ class TestShellProviderLlmCall(unittest.TestCase):
         assert result["content"] == "Qwen response"
         assert result["shell_provider"] == "qwen"
 
+    @patch("subprocess.Popen")
+    def test_shell_provider_agy_default(self, mock_popen):
+        """Test built-in agy shell provider uses headless text-via-stdin flags."""
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.communicate.return_value = ("AGY response", "")
+        mock_popen.return_value = mock_proc
+
+        result = self.llm_call(
+            state={},
+            model="ignored",
+            messages=[{"role": "user", "content": "Hello AGY"}],
+            provider="shell",
+            shell_provider="agy",
+        )
+
+        assert result["content"] == "AGY response"
+        assert result["shell_provider"] == "agy"
+        cmd = mock_popen.call_args[0][0]
+        assert cmd[0] == "agy"
+        assert "--dangerously-skip-permissions" in cmd
+        assert "--disable-slash-commands" in cmd
+        assert "--input-format" in cmd
+        assert "text" in cmd
+        assert mock_popen.call_args[1]["stdin"] == subprocess.PIPE
+        assert mock_proc.communicate.call_args.kwargs.get("input") == "Hello AGY"
+
+    @patch("subprocess.Popen")
+    def test_shell_provider_agy_json_envelope_success_and_error(self, mock_popen):
+        """Test parsing agy --output-format json responses and error statuses."""
+        import json
+
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.communicate.return_value = (
+            json.dumps(
+                {
+                    "conversation_id": "conv-123",
+                    "status": "SUCCESS",
+                    "response": "Parsed AGY response\n",
+                    "duration_seconds": 2.5,
+                    "num_turns": 1,
+                    "usage": {
+                        "input_tokens": 1000,
+                        "output_tokens": 200,
+                        "thinking_tokens": 50,
+                        "cache_read_tokens": 800,
+                        "total_tokens": 1200,
+                    },
+                }
+            ),
+            "",
+        )
+        mock_popen.return_value = mock_proc
+
+        ok = self.llm_call(
+            state={},
+            model="ignored",
+            messages=[{"role": "user", "content": "Hello"}],
+            provider="shell",
+            shell_provider="agy",
+        )
+        assert ok["content"] == "Parsed AGY response"
+        assert ok["usage"]["prompt_tokens"] == 1000
+        assert ok["usage"]["completion_tokens"] == 200
+        assert ok["usage"]["total_tokens"] == 1200
+        assert ok["usage"]["thinking_tokens"] == 50
+
+        mock_proc.communicate.return_value = (
+            json.dumps(
+                {
+                    "conversation_id": "conv-124",
+                    "status": "ERROR",
+                    "response": "",
+                    "error": "invalid model selection",
+                }
+            ),
+            "",
+        )
+        err = self.llm_call(
+            state={},
+            model="ignored",
+            messages=[{"role": "user", "content": "Hello"}],
+            provider="shell",
+            shell_provider="agy",
+        )
+        assert err["success"] is False
+        assert "invalid model selection" in err["error"]
+
+    @patch("subprocess.Popen")
+    def test_large_prompt_fallback_preserves_substituted_model(self, mock_popen):
+        """When a >100KB prompt drops {prompt} and switches to stdin, {model} stays resolved."""
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.communicate.return_value = ("Large prompt ok", "")
+        mock_popen.return_value = mock_proc
+
+        self.mock_engine.shell_providers = {
+            "big_cli": {
+                "command": "claude",
+                "args": ["-p", "{prompt}", "--model", "{model}"],
+            }
+        }
+        big_prompt = "x" * 100500
+        result = self.llm_call(
+            state={},
+            model="claude-opus-5",
+            messages=[{"role": "user", "content": big_prompt}],
+            provider="shell",
+            shell_provider="big_cli",
+        )
+
+        assert result["content"] == "Large prompt ok"
+        cmd = mock_popen.call_args[0][0]
+        assert cmd == ["claude", "-p", "--model", "claude-opus-5"]
+        assert mock_proc.communicate.call_args.kwargs.get("input") == big_prompt
+
 
 class TestShellProviderLlmStream(unittest.TestCase):
     """Test llm.stream with provider=shell."""

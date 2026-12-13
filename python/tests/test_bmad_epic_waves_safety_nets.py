@@ -559,8 +559,13 @@ def graph_state(repo: Path, graph_output: str, **overrides) -> dict:
 
 
 def test_omitted_dev_model_resolves_for_every_epic_wave_llm_call() -> None:
+    from jinja2 import Template
+
     spec = yaml.safe_load((WORKFLOWS / "bmad-epic-waves.yaml").read_text())
-    expected = "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else 'gpt-5.6-sol') }}"
+    expected = (
+        "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' "
+        "else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+    )
     llm_models = [
         node["with"]["model"]
         for node in spec["nodes"]
@@ -571,17 +576,46 @@ def test_omitted_dev_model_resolves_for_every_epic_wave_llm_call() -> None:
     assert set(llm_models) == {expected}
     prep = next(node for node in spec["nodes"] if node["name"] == "prep_create")
     assert prep["input"]["dev_model"] == expected
+    assert prep["input"]["dev_harness"] == "{{ state.dev_harness | default('agy', true) }}"
+
+    # Verify Jinja resolution for default (agy), claude, codex, and explicit override.
+    tpl = Template(expected)
+    assert tpl.render(state={}) == "gemini-4-neon-xhigh"
+    assert tpl.render(state={"dev_harness": "agy"}) == "gemini-4-neon-xhigh"
+    assert tpl.render(state={"dev_harness": "claude"}) == "claude-opus-5"
+    assert tpl.render(state={"dev_harness": "codex"}) == "gpt-5.6-sol"
+    assert tpl.render(state={"dev_harness": "agy", "dev_model": "gemini-4-neon-high"}) == "gemini-4-neon-high"
 
 
-def test_review_harness_exposes_codex_default_and_claude_provider() -> None:
+def test_review_harness_exposes_agy_default_plus_claude_and_codex_providers() -> None:
+    from jinja2 import Template
+
     epic = yaml.safe_load((WORKFLOWS / "bmad-epic-waves.yaml").read_text())
     cycle = yaml.safe_load((WORKFLOWS / "bmad-story-cycle.yaml").read_text())
+    create = yaml.safe_load((WORKFLOWS / "bmad-create-story.yaml").read_text())
 
     assert epic["state_schema"]["review_harness"] == "str"
+    assert epic["settings"]["shell_providers"]["agy"]["command"] == "agy"
+    assert create["settings"]["shell_providers"]["agy"]["command"] == "agy"
+    assert cycle["settings"]["shell_providers"]["agy_review"]["command"] == "agy"
     assert cycle["settings"]["shell_providers"]["claude_review"]["command"] == "claude"
-    review = next(node for node in cycle["nodes"] if node["name"] == "code_review")
-    assert "claude_review" in review["with"]["shell_provider"]
+    assert cycle["settings"]["shell_providers"]["codex_review"]["command"] == "codex"
+    assert "--model" in cycle["settings"]["shell_providers"]["agy_review"]["args"]
+    assert "--dangerously-skip-permissions" in cycle["settings"]["shell_providers"]["agy_review"]["args"]
+    assert "--input-format" in cycle["settings"]["shell_providers"]["agy_review"]["args"]
+    assert "--effort" not in cycle["settings"]["shell_providers"]["agy_review"]["args"]
     assert "--model" in cycle["settings"]["shell_providers"]["claude_review"]["args"]
+
+    review = next(node for node in cycle["nodes"] if node["name"] == "code_review")
+    provider_tpl = Template(review["with"]["shell_provider"])
+    model_tpl = Template(review["with"]["model"])
+    assert provider_tpl.render(state={}) == "agy_review"
+    assert model_tpl.render(state={}) == "claude-opus-5-5-high"
+    assert provider_tpl.render(state={"review_harness": "claude"}) == "claude_review"
+    assert model_tpl.render(state={"review_harness": "claude"}) == "claude-opus-5"
+    assert provider_tpl.render(state={"review_harness": "codex"}) == "codex_review"
+    assert model_tpl.render(state={"review_harness": "codex"}) == "gpt-5.6-sol"
+    assert model_tpl.render(state={"review_harness": "agy", "review_model": "gemini-4-neon-xhigh"}) == "gemini-4-neon-xhigh"
 
 
 def test_graph_prompt_respects_literal_order_and_later_go_live_gates() -> None:
@@ -673,13 +707,48 @@ def test_complexity_maps_each_story_to_its_tier_provider(tmp_path: Path) -> None
 
     assert result["story_tiers"] == {"36-1-base": "standard", "36-3-solta": "trivial"}
     assert result["story_routes"] == {"36-1-base": "standard", "36-3-solta": "trivial"}
-    assert result["tier_providers"]["trivial"] == "codex_trivial"
-    assert result["dot_payloads"]["36-1-base"]["dev_provider"] == "codex_standard"
-    assert result["dot_payloads"]["36-1-base"]["fix_provider"] == "codex_high_risk"
+    assert result["tier_providers"]["trivial"] == "agy_trivial"
+    assert result["dot_payloads"]["36-1-base"]["dev_provider"] == "agy_standard"
+    assert result["dot_payloads"]["36-1-base"]["fix_provider"] == "agy_high_risk"
+    assert result["dot_payloads"]["36-1-base"]["review_provider"] == "agy_review"
+    assert result["dot_payloads"]["36-1-base"]["review_model"] == "claude-opus-5-5-high"
+    assert result["dot_payloads"]["36-1-base"]["finish_provider"] == "agy_finish"
     # A story que o classificador omitiu cai no default, e isso não é erro.
     assert "36-2-consumidora" not in result["story_tiers"]
-    assert result["dot_payloads"]["36-2-consumidora"]["dev_provider"] == "codex"
-    assert result["dot_payloads"]["36-2-consumidora"]["fix_provider"] == "codex_frontier"
+    assert result["dot_payloads"]["36-2-consumidora"]["dev_provider"] == "agy"
+    assert result["dot_payloads"]["36-2-consumidora"]["fix_provider"] == "agy_frontier"
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected_standard", "expected_fix", "expected_fallback", "expected_finish"),
+    [
+        ("agy", "agy_standard", "agy_high_risk", "agy", "agy_finish"),
+        ("claude", "claude_standard", "claude_high_risk", "claude", "claude_finish"),
+        ("codex", "codex_standard", "codex_high_risk", "codex", "codex_finish"),
+    ],
+)
+def test_explicit_dev_harness_maps_all_tier_and_fallback_providers(
+    tmp_path: Path,
+    harness: str,
+    expected_standard: str,
+    expected_fix: str,
+    expected_fallback: str,
+    expected_finish: str,
+) -> None:
+    repo = init_repo(tmp_path / "repo")
+    output = (
+        "COMPLEXITY: 36-1-base [standard] contrato novo\n"
+        "RISK_FLAGS: 36-1-base [none] sem risco\n"
+    )
+    result = run_node(
+        "bmad-epic-waves",
+        "build_waves",
+        graph_state(repo, output, auto_model=True, dev_harness=harness),
+    )
+    assert result["dot_payloads"]["36-1-base"]["dev_provider"] == expected_standard
+    assert result["dot_payloads"]["36-1-base"]["fix_provider"] == expected_fix
+    assert result["dot_payloads"]["36-1-base"]["finish_provider"] == expected_finish
+    assert result["dot_payloads"]["36-2-consumidora"]["dev_provider"] == expected_fallback
 
 
 def test_complexity_accepts_valid_bare_tier_from_shell_provider(tmp_path: Path) -> None:
@@ -695,7 +764,7 @@ def test_complexity_accepts_valid_bare_tier_from_shell_provider(tmp_path: Path) 
 
     assert result["story_tiers"] == {"36-1-base": "frontier"}
     assert result["story_routes"] == {"36-1-base": "frontier"}
-    assert result["dot_payloads"]["36-1-base"]["dev_provider"] == "codex_frontier"
+    assert result["dot_payloads"]["36-1-base"]["dev_provider"] == "agy_frontier"
 
 
 def test_complexity_is_ignored_when_auto_model_is_off(tmp_path: Path) -> None:
@@ -712,7 +781,7 @@ def test_complexity_is_ignored_when_auto_model_is_off(tmp_path: Path) -> None:
     assert result["story_routes"] == {}
 
 
-def test_explicit_dependencies_bypass_classification_and_keep_sol_xhigh_fallback(
+def test_explicit_dependencies_bypass_classification_and_keep_conservative_fallback(
     tmp_path: Path,
 ) -> None:
     repo = init_repo(tmp_path / "repo")
@@ -729,7 +798,7 @@ def test_explicit_dependencies_bypass_classification_and_keep_sol_xhigh_fallback
     assert result["story_tiers"] == {}
     assert result["story_routes"] == {}
     assert all(
-        payload["dev_provider"] == "codex"
+        payload["dev_provider"] == "agy"
         for payload in result["dot_payloads"].values()
     )
 
@@ -756,9 +825,9 @@ def test_balanced_routing_is_default_and_risk_flags_only_raise_routes(
         "36-3-solta": "frontier",
     }
     assert result["story_risk_flags"]["36-1-base"] == ["public_contract"]
-    assert result["dot_payloads"]["36-1-base"]["dev_provider"] == "codex_high_risk"
-    assert result["dot_payloads"]["36-2-consumidora"]["dev_provider"] == "codex_transversal"
-    assert result["dot_payloads"]["36-3-solta"]["dev_provider"] == "codex_frontier"
+    assert result["dot_payloads"]["36-1-base"]["dev_provider"] == "agy_high_risk"
+    assert result["dot_payloads"]["36-2-consumidora"]["dev_provider"] == "agy_transversal"
+    assert result["dot_payloads"]["36-3-solta"]["dev_provider"] == "agy_frontier"
 
 
 def test_unknown_risk_flag_fails_safe_to_frontier(tmp_path: Path) -> None:
@@ -772,7 +841,7 @@ def test_unknown_risk_flag_fails_safe_to_frontier(tmp_path: Path) -> None:
 
     assert result["story_routes"]["36-1-base"] == "frontier"
     assert result["story_risk_flags"]["36-1-base"] == ["unknown:quantum_contract"]
-    assert result["dot_payloads"]["36-1-base"]["dev_provider"] == "codex_frontier"
+    assert result["dot_payloads"]["36-1-base"]["dev_provider"] == "agy_frontier"
 
 
 def test_missing_or_malformed_risk_line_fails_safe_to_frontier(tmp_path: Path) -> None:
@@ -795,6 +864,36 @@ def test_story_cycle_providers_match_the_balanced_policy() -> None:
     def args(name: str) -> list[str]:
         return providers[name]["args"]
 
+    # AGY balanced Gemini 4 + Claude Opus 5.5 review policy
+    assert "gemini-4-hydrogen-low" in args("agy_trivial")
+    assert "gemini-4-hydrogen-medium" in args("agy_small")
+    assert "gemini-4-carbon-medium" in args("agy_standard")
+    assert "gemini-4-carbon-high" in args("agy_transversal")
+    assert "gemini-4-neon-high" in args("agy_high_risk")
+    assert "gemini-4-neon-xhigh" in args("agy_frontier")
+    assert "gemini-4-hydrogen-low" in args("agy_finish")
+    assert "{model}" in args("agy")
+    assert "{model}" in args("agy_review")
+    for agy_name in (
+        "agy",
+        "agy_review",
+        "agy_trivial",
+        "agy_small",
+        "agy_standard",
+        "agy_transversal",
+        "agy_high_risk",
+        "agy_frontier",
+        "agy_finish",
+    ):
+        assert providers[agy_name]["command"] == "agy"
+        assert providers[agy_name]["stdin_mode"] == "pipe"
+        assert "--dangerously-skip-permissions" in args(agy_name)
+        assert "--disable-slash-commands" in args(agy_name)
+        assert "--input-format" in args(agy_name)
+        assert "text" in args(agy_name)
+        assert "--effort" not in args(agy_name)
+
+    # Codex policy preserved for explicit opt-in
     assert "model=gpt-5.6-luna" in args("codex_trivial")
     assert "model_reasoning_effort=low" in args("codex_trivial")
     assert "model=gpt-5.6-terra" in args("codex_small")
@@ -811,6 +910,36 @@ def test_story_cycle_providers_match_the_balanced_policy() -> None:
     assert "model_reasoning_effort=xhigh" in args("codex_review")
     assert "model=gpt-5.6-luna" in args("codex_finish")
     assert "model_reasoning_effort=low" in args("codex_finish")
+
+
+def test_discover_epic_falls_back_to_dot_agent_skills_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".agent" / "skills").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+
+    result = run_node(
+        "bmad-epic-waves",
+        "discover_epic",
+        {"arg": "epic-1", "repo_path": str(tmp_path)},
+    )
+    assert result["skills_dir"] == str(tmp_path / ".agent" / "skills")
+
+
+def test_invalid_harnesses_are_refused(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    with pytest.raises(ValueError, match="dev_harness inválido"):
+        run_node(
+            "bmad-epic-waves",
+            "build_waves",
+            graph_state(repo, "ANALYSIS: ok", dev_harness="unknown"),
+        )
+    with pytest.raises(ValueError, match="review_harness inválido"):
+        run_node(
+            "bmad-epic-waves",
+            "build_waves",
+            graph_state(repo, "ANALYSIS: ok", review_harness="unknown"),
+        )
 
 
 def test_duplicate_complexity_entry_keeps_the_first_and_reports(tmp_path: Path) -> None:
