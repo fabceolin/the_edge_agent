@@ -1,0 +1,1971 @@
+"""Deferred end-of-epic parallel batch code review for BMAD epic-waves.
+
+When ``bmad-epic-waves`` runs with ``review_mode: "batch_end"``, every story in
+the dependency waves executes without per-story code review
+(``max_review_cycles=0``, ``review_handoff="manual"``) and merges onto the
+target branch with ``sprint-status.yaml`` set to ``review``.
+
+After all waves integrate, this module orchestrates the deferred review stage:
+
+1. Groups integrated stories pending review by epic into balanced batches.
+2. Runs parallel, strictly read-only cross-model adversarial reviews across one
+   or more CLI providers (``agy``, ``claude``, ``codex``) with automatic
+   cross-provider fallback and resumable per-round caching.
+3. Parses the structured ``## Veredito por Story`` table and verified findings
+   fail-closed (missing stories, unparseable output, or contradictory
+   CRITICAL/HIGH counts are never treated as ``APPROVED``).
+4. Optionally runs a consolidated fix -> full-suite test -> commit -> focused
+   cross-model re-verification loop (including previously approved stories
+   whose files overlap the fix diff) up to ``max_rounds``.
+5. Promotes only verified ``APPROVED`` stories from ``review`` to ``done`` in
+   ``sprint-status.yaml`` (preserving comments and validating YAML) and writes
+   a consolidated Markdown report plus JSON summary.
+
+Can also be invoked directly as a standalone CLI:
+
+    python -m the_edge_agent.bmad_epic_waves_batch_review --repo ... --stories ...
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Callable, Iterable, Sequence
+
+import yaml
+
+from the_edge_agent.bmad_epic_waves_git import (
+    heartbeat_main_repo_lock,
+    is_ancestor,
+)
+from the_edge_agent.bmad_epic_waves_integrate import mark_stories_done
+
+VALID_HARNESSES = frozenset({"agy", "claude", "codex"})
+
+DEFAULT_REVIEW_MODELS: dict[str, str] = {
+    "agy": "claude-opus-5-5-high",
+    "claude": "claude-opus-5",
+    "codex": "gpt-5.6-sol",
+}
+
+DEFAULT_FIX_MODELS: dict[str, str] = {
+    "agy": "gemini-4-neon-xhigh",
+    "claude": "claude-opus-5",
+    "codex": "gpt-5.6-sol",
+}
+
+DEFAULT_REVIEW_EFFORT: dict[str, str] = {
+    "agy": "",
+    "claude": "high",
+    "codex": "high",
+}
+
+DEFAULT_FIX_EFFORT: dict[str, str] = {
+    "agy": "",
+    "claude": "high",
+    "codex": "xhigh",
+}
+
+
+# ---------------------------------------------------------------------------
+# Data structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    harness: str
+    model: str
+    workers: int = 4
+    effort: str = ""
+    timeout: int = 1800
+
+    def label(self) -> str:
+        return f"{self.harness}:{self.model}"
+
+
+@dataclass(frozen=True)
+class StoryReviewInput:
+    key: str
+    short_id: str
+    epic_num: str
+    story_file: str
+    merge_sha: str = ""
+    files_changed: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReviewBatch:
+    batch_id: str
+    title: str
+    epic_num: str
+    stories: tuple[StoryReviewInput, ...]
+    primary_provider_idx: int = 0
+
+
+@dataclass(frozen=True)
+class ReviewFinding:
+    severity: str  # CRITICAL | HIGH | MEDIUM
+    story_key: str
+    story_short_id: str
+    title: str
+    location: str
+    body: str
+    batch_id: str
+    round_num: int
+
+
+@dataclass(frozen=True)
+class StoryVerdict:
+    key: str
+    short_id: str
+    verdict: str  # APPROVED | CHANGES_REQUESTED | BLOCKED | MISSING | ERROR
+    critical: int
+    high: int
+    medium: int
+    summary: str
+    batch_id: str
+    provider: str
+    model: str
+    round_num: int
+
+
+@dataclass(frozen=True)
+class ParsedBatchReport:
+    table_found: bool
+    verdicts: dict[str, StoryVerdict]
+    findings: tuple[ReviewFinding, ...]
+    missing_keys: tuple[str, ...]
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass
+class BatchReviewConfig:
+    repo_path: str
+    story_keys: list[str]
+    sprint_status_path: str = "_bmad-output/implementation-artifacts/sprint-status.yaml"
+    implementation_artifacts_dir: str = "_bmad-output/implementation-artifacts"
+    target_branch: str = "main"
+    run_base_head: str = ""
+    merged_tips: dict[str, str] = field(default_factory=dict)
+    output_dir: str = ""
+    providers: list[ProviderSpec] = field(default_factory=list)
+    fallback_providers: list[ProviderSpec] = field(default_factory=list)
+    fix_harness: str = "agy"
+    fix_model: str = ""
+    fix_timeout: int = 3600
+    max_stories_per_batch: int = 4
+    max_parallel: int = 4
+    max_rounds: int = 2
+    auto_fix: bool = True
+    defer_tests: bool = False
+    test_command: str = ""
+    test_timeout: int = 1800
+    communication_language: str = "Português"
+    extra_rules: str = ""
+    promote_approved: bool = True
+    lock_owner: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Provider normalization & validation
+# ---------------------------------------------------------------------------
+
+
+def normalize_provider_spec(
+    raw: str | dict | ProviderSpec,
+    *,
+    default_workers: int = 4,
+    default_timeout: int = 1800,
+) -> ProviderSpec:
+    """Normalize a string (``'claude'``) or dict into a validated ``ProviderSpec``."""
+    if isinstance(raw, ProviderSpec):
+        return raw
+    if isinstance(raw, str):
+        harness = raw.strip().lower()
+        if harness not in VALID_HARNESSES:
+            raise ValueError(
+                f"batch review harness inválido: {raw!r}; use 'agy', 'claude' ou 'codex'"
+            )
+        return ProviderSpec(
+            harness=harness,
+            model=DEFAULT_REVIEW_MODELS[harness],
+            workers=max(1, int(default_workers)),
+            effort=DEFAULT_REVIEW_EFFORT[harness],
+            timeout=max(60, int(default_timeout)),
+        )
+    if isinstance(raw, dict):
+        harness = str(raw.get("harness") or "").strip().lower()
+        if harness not in VALID_HARNESSES:
+            raise ValueError(
+                f"batch review harness inválido: {harness!r}; use 'agy', 'claude' ou 'codex'"
+            )
+        model = str(raw.get("model") or DEFAULT_REVIEW_MODELS[harness]).strip()
+        workers = max(1, int(raw.get("workers", default_workers)))
+        effort = str(raw.get("effort", DEFAULT_REVIEW_EFFORT[harness]) or "").strip()
+        timeout = max(60, int(raw.get("timeout", default_timeout)))
+        return ProviderSpec(
+            harness=harness,
+            model=model,
+            workers=workers,
+            effort=effort,
+            timeout=timeout,
+        )
+    raise ValueError(f"Provider inválido para batch_review: {raw!r}")
+
+
+def resolve_review_providers(
+    *,
+    review_harness: str = "agy",
+    review_model: str = "",
+    batch_review_providers: Sequence[str | dict | ProviderSpec] | None = None,
+    review_fallback_harness: str = "",
+    review_fallback_model: str = "",
+    max_parallel: int = 4,
+    timeout: int = 1800,
+) -> tuple[list[ProviderSpec], list[ProviderSpec]]:
+    """Resolve primary pool providers and fallback providers.
+
+    - ``batch_review_providers`` configures load-balanced parallel pools that
+      also cross-fallback to one another on failure.
+    - ``review_fallback_harness`` adds a fallback-only provider (never used
+      unless the primary provider fails).
+    """
+    pools: list[ProviderSpec] = []
+    if batch_review_providers:
+        for item in batch_review_providers:
+            pools.append(
+                normalize_provider_spec(
+                    item, default_workers=max_parallel, default_timeout=timeout
+                )
+            )
+    else:
+        primary_h = str(review_harness or "agy").strip().lower()
+        if primary_h not in VALID_HARNESSES:
+            raise ValueError(
+                f"review_harness inválido: {primary_h!r}; use 'agy', 'claude' ou 'codex'"
+            )
+        primary_m = str(review_model or DEFAULT_REVIEW_MODELS[primary_h]).strip()
+        pools.append(
+            ProviderSpec(
+                harness=primary_h,
+                model=primary_m,
+                workers=max(1, int(max_parallel)),
+                effort=DEFAULT_REVIEW_EFFORT[primary_h],
+                timeout=max(60, int(timeout)),
+            )
+        )
+
+    fallbacks: list[ProviderSpec] = []
+    fb_h = str(review_fallback_harness or "").strip().lower()
+    if fb_h:
+        if fb_h not in VALID_HARNESSES:
+            raise ValueError(
+                f"review_fallback_harness inválido: {fb_h!r}; use 'agy', 'claude' ou 'codex'"
+            )
+        fb_m = str(review_fallback_model or DEFAULT_REVIEW_MODELS[fb_h]).strip()
+        fb_spec = ProviderSpec(
+            harness=fb_h,
+            model=fb_m,
+            workers=max(1, int(max_parallel)),
+            effort=DEFAULT_REVIEW_EFFORT[fb_h],
+            timeout=max(60, int(timeout)),
+        )
+        if not any(p.harness == fb_spec.harness and p.model == fb_spec.model for p in pools):
+            fallbacks.append(fb_spec)
+
+    return pools, fallbacks
+
+
+# ---------------------------------------------------------------------------
+# Git helpers & working-tree integrity guard
+# ---------------------------------------------------------------------------
+
+
+def _git(repo: str | Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args], cwd=str(repo), capture_output=True, text=True, check=False
+    )
+
+
+def _git_out(repo: str | Path, *args: str) -> str:
+    return _git(repo, *args).stdout.strip()
+
+
+@dataclass(frozen=True)
+class TreeSnapshot:
+    head: str
+    status_lines: frozenset[str]
+    diff_sha256: str
+
+
+def snapshot_git_tree(
+    repo: str | Path,
+    *,
+    ignore_prefixes: Sequence[str] = (),
+) -> TreeSnapshot:
+    """Capture HEAD, porcelain status lines, and working diff digest.
+
+    Comparing two snapshots detects any mutation made by a read-only reviewer
+    even in repositories that already carry unrelated dirty/untracked files
+    from concurrent operator sessions.
+    """
+    head = _git_out(repo, "rev-parse", "HEAD")
+    porcelain = _git(repo, "status", "--porcelain").stdout
+    norm_ignores = tuple(p.strip("/") for p in ignore_prefixes if p and p.strip("/"))
+    kept_lines: list[str] = []
+    for raw in porcelain.splitlines():
+        line = raw.rstrip("\n")
+        if not line.strip():
+            continue
+        path_part = line[3:].strip().strip('"')
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip().strip('"')
+        norm_path = path_part.strip("/")
+        if norm_ignores and any(
+            norm_path == pref or norm_path.startswith(pref + "/") for pref in norm_ignores
+        ):
+            continue
+        kept_lines.append(line)
+    status_lines = frozenset(kept_lines)
+    diff_bytes = subprocess.run(
+        ["git", "diff", "HEAD"], cwd=str(repo), capture_output=True, check=False
+    ).stdout
+    diff_hash = hashlib.sha256(diff_bytes).hexdigest()
+    return TreeSnapshot(head=head, status_lines=status_lines, diff_sha256=diff_hash)
+
+
+def tree_mutated(before: TreeSnapshot, after: TreeSnapshot) -> tuple[bool, str]:
+    """Return ``(mutated, reason)`` comparing two snapshots."""
+    reasons: list[str] = []
+    if before.head != after.head:
+        reasons.append(f"HEAD changed ({before.head[:8]} -> {after.head[:8]})")
+    added = sorted(after.status_lines - before.status_lines)
+    removed = sorted(before.status_lines - after.status_lines)
+    if added:
+        reasons.append(f"new status entries: {added[:10]}")
+    if removed:
+        reasons.append(f"removed status entries: {removed[:10]}")
+    if before.diff_sha256 != after.diff_sha256:
+        reasons.append("working tree diff digest changed")
+    return bool(reasons), "; ".join(reasons)
+
+
+# ---------------------------------------------------------------------------
+# Story discovery & balanced batch planning
+# ---------------------------------------------------------------------------
+
+
+def _natural_key(text: str) -> tuple[tuple[int, int | str], ...]:
+    parts = re.split(r"(\d+)", str(text))
+    return tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts if p)
+
+
+def _epic_prefix(key: str) -> str:
+    return key.split("-", 1)[0] if "-" in key else "misc"
+
+
+def compute_short_ids(keys: Sequence[str]) -> dict[str, str]:
+    """Derive concise story IDs (e.g. ``111-2`` from ``111-2-tabela``) without collisions."""
+    provisional: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for k in keys:
+        short = "-".join(k.split("-")[:2]) if "-" in k else k
+        provisional[k] = short
+        counts[short] = counts.get(short, 0) + 1
+    return {k: (k if counts[short] > 1 else short) for k, short in provisional.items()}
+
+
+def discover_story_review_inputs(
+    repo: str | Path,
+    story_keys: Sequence[str],
+    implementation_artifacts_dir: str = "_bmad-output/implementation-artifacts",
+    run_base_head: str = "",
+    merged_tips: dict[str, str] | None = None,
+) -> list[StoryReviewInput]:
+    """Collect merge commits, story file paths, and changed files for each story."""
+    repo_path = Path(repo)
+    tips = merged_tips or {}
+    short_ids = compute_short_ids(story_keys)
+
+    # Map story key -> merge commit SHA on target branch.
+    merge_by_key: dict[str, str] = {}
+    log_range = f"{run_base_head}..HEAD" if run_base_head else "HEAD"
+    merges_out = _git(repo_path, "log", "--merges", "--format=%H %s", log_range).stdout
+    for line in merges_out.splitlines():
+        sha, _, subj = line.partition(" ")
+        if subj.startswith("merge: story "):
+            k = subj[len("merge: story ") :].split(" ", 1)[0].strip()
+            if k and k not in merge_by_key:
+                merge_by_key[k] = sha
+
+    impl_rel = implementation_artifacts_dir.strip("/")
+    results: list[StoryReviewInput] = []
+    for key in sorted(story_keys, key=_natural_key):
+        short_id = short_ids[key]
+        epic_num = _epic_prefix(key)
+        story_rel = f"{impl_rel}/{key}.md" if impl_rel else f"{key}.md"
+        if not (repo_path / story_rel).is_file():
+            matches = sorted((repo_path / impl_rel).glob(f"{short_id}-*.md")) if (repo_path / impl_rel).is_dir() else []
+            if matches:
+                story_rel = str(matches[0].relative_to(repo_path))
+
+        merge_sha = merge_by_key.get(key, "")
+        tip_sha = tips.get(key, "")
+        changed: list[str] = []
+        if merge_sha:
+            diff_out = _git(repo_path, "diff", "--name-only", f"{merge_sha}^1", merge_sha).stdout
+            changed = [f for f in diff_out.splitlines() if f.strip() and not f.startswith("_bmad-output/")]
+        elif tip_sha:
+            # Non-merge fallback: diff against parent of tip or show files touched by tip.
+            diff_out = _git(repo_path, "show", "--pretty=", "--name-only", tip_sha).stdout
+            changed = [f for f in diff_out.splitlines() if f.strip() and not f.startswith("_bmad-output/")]
+            merge_sha = tip_sha
+
+        results.append(
+            StoryReviewInput(
+                key=key,
+                short_id=short_id,
+                epic_num=epic_num,
+                story_file=story_rel,
+                merge_sha=merge_sha[:12] if merge_sha else "",
+                files_changed=tuple(dict.fromkeys(changed)),
+            )
+        )
+    return results
+
+
+def plan_review_batches(
+    stories: Sequence[StoryReviewInput],
+    *,
+    max_stories: int = 4,
+    num_providers: int = 1,
+) -> list[ReviewBatch]:
+    """Group stories by epic into balanced batches of at most ``max_stories``."""
+    if not stories:
+        return []
+    cap = max(1, int(max_stories))
+    n_prov = max(1, int(num_providers))
+
+    by_epic: dict[str, list[StoryReviewInput]] = {}
+    for item in sorted(stories, key=lambda s: (_natural_key(s.epic_num), _natural_key(s.key))):
+        by_epic.setdefault(item.epic_num, []).append(item)
+
+    batches: list[ReviewBatch] = []
+    seq = 0
+    for epic_num in sorted(by_epic.keys(), key=_natural_key):
+        group = by_epic[epic_num]
+        n = len(group)
+        chunks = math.ceil(n / cap)
+        base, rem = divmod(n, chunks)
+        offset = 0
+        for part_idx in range(chunks):
+            size = base + (1 if part_idx < rem else 0)
+            slice_items = tuple(group[offset : offset + size])
+            offset += size
+            seq += 1
+            suffix = chr(ord("a") + part_idx) if chunks > 1 else ""
+            batch_id = f"B{seq:02d}-epic-{epic_num}{suffix}"
+            part_label = f" (parte {chr(ord('A') + part_idx)})" if chunks > 1 else ""
+            title = f"Epic {epic_num}{part_label}: " + ", ".join(s.short_id for s in slice_items)
+            batches.append(
+                ReviewBatch(
+                    batch_id=batch_id,
+                    title=title,
+                    epic_num=epic_num,
+                    stories=slice_items,
+                    primary_provider_idx=(seq - 1) % n_prov,
+                )
+            )
+    return batches
+
+
+# ---------------------------------------------------------------------------
+# Prompts (Round 1 full review, Round 2+ fix verification, and Fix agent)
+# ---------------------------------------------------------------------------
+
+
+def build_batch_review_prompt(
+    batch: ReviewBatch,
+    *,
+    repo_path: str,
+    head_sha: str,
+    communication_language: str = "Português",
+    round_num: int = 1,
+    prior_findings: Sequence[ReviewFinding] = (),
+    fix_commit_range: str = "",
+    suite_status_note: str = "",
+    extra_rules: str = "",
+) -> str:
+    """Build a strict read-only adversarial review prompt for one batch."""
+    story_blocks: list[str] = []
+    for s in batch.stories:
+        if s.files_changed:
+            files_preview = "\n".join(f"  - `{f}`" for f in s.files_changed[:40])
+            if len(s.files_changed) > 40:
+                extra = len(s.files_changed) - 40
+                diff_hint = (
+                    f"git diff --name-only {s.merge_sha}^1 {s.merge_sha}"
+                    if s.merge_sha
+                    else "git log --stat"
+                )
+                files_preview += f"\n  - ... (+{extra} more; run `{diff_hint}`)"
+        else:
+            files_preview = "  - (inspecione o arquivo da story e o histórico git no HEAD)"
+        merge_line = (
+            f"- Commit/Merge on target branch: `{s.merge_sha}` "
+            f"(inspect diff with `git show {s.merge_sha}` or `git diff {s.merge_sha}^1 {s.merge_sha} -- <path>`)\n"
+            if s.merge_sha
+            else ""
+        )
+        story_blocks.append(
+            f"### Story `{s.short_id}` (`{s.key}`)\n"
+            f"- Story spec file: `{s.story_file}`\n"
+            f"{merge_line}"
+            f"- Non-bmad files changed ({len(s.files_changed)}):\n{files_preview}"
+        )
+    stories_text = "\n\n".join(story_blocks)
+
+    round_section = ""
+    if round_num > 1:
+        finding_lines = []
+        for f in prior_findings:
+            finding_lines.append(
+                f"- **[{f.severity}] [{f.story_short_id}] {f.title}** (`{f.location}`)\n"
+                + ("\n".join(f"  {line}" for line in f.body.splitlines()[:6]) if f.body else "")
+            )
+        findings_block = "\n".join(finding_lines) if finding_lines else "- (verify fix overlap / no regression introduced)"
+        range_note = (
+            f"Inspect the fix diff with `git diff {fix_commit_range}` and verify the current files on disk at HEAD `{head_sha}`."
+            if fix_commit_range
+            else f"Inspect the current files on disk at HEAD `{head_sha}`."
+        )
+        round_section = f"""
+## VERIFICATION ROUND #{round_num} FOCUS
+This is a follow-up verification round after consolidated fixes were committed.
+{range_note}
+
+Prior findings / focus items to verify:
+{findings_block}
+
+Check BOTH:
+1. Every prior finding above is genuinely fixed in the current HEAD `{head_sha}` (with regression tests where applicable).
+2. The fix commit did NOT introduce any new CRITICAL, HIGH, or blocking MEDIUM defect or regression in these stories.
+"""
+
+    suite_section = f"\n## CURRENT SUITE STATUS\n{suite_status_note}\n" if suite_status_note else ""
+    extra_section = f"\n## REPOSITORY-SPECIFIC SAFETY RULES\n{extra_rules.strip()}\n" if extra_rules.strip() else ""
+    expected_ids = ", ".join(f"`{s.short_id}`" for s in batch.stories)
+
+    return f"""You are a senior adversarial code reviewer running a cross-model BMAD batch code review on repository `{repo_path}` at HEAD `{head_sha}`.
+Batch: `{batch.batch_id}` — {batch.title} (Round #{round_num})
+
+## STRICT SAFETY & READ-ONLY RULES
+- **100% READ-ONLY.** NEVER create, edit, delete, stage, or commit any file in the repository.
+- NEVER run `git push`, `git add`, `git commit`, `git reset`, `git checkout`, `git stash`, or any destructive or production/deploy command.
+- You may inspect files with read/grep tools and run read-only `git diff` / `git show` / `git log` commands.
+- **Credential hygiene:** NEVER echo real credentials, API keys, tokens, or sensitive production PII in your output.
+{extra_section}
+## WHAT TO REVIEW
+Review EVERY story in this batch ({expected_ids}) against the ACTUAL code currently at HEAD `{head_sha}` (not just the original merge commit, because later stories or post-integration fixes may have modified or resolved things — verify every potential finding directly on disk!).
+
+{stories_text}
+{round_section}{suite_section}
+## ADVERSARIAL REVIEW LENSES (check all 6; report ONLY verified real defects)
+1. **Acceptance Criteria & Invariants:** Any missing, broken, or partially satisfied AC from the story file?
+2. **Security, PII & Secrets:** Secret/PII leak in logs, errors, HTML, exports, metrics, or admin; XSS; SSRF; SQL injection; tenant isolation/authorization bypass; privilege escalation.
+3. **Fail-Closed, Concurrency & Idempotency:** Silent fallback hiding errors, missing transaction/lock/unique constraint, duplicate side-effect hazard, crash-recovery bug, timezone/clock bug, broken migration.
+4. **Cross-Story Integration:** Any mismatch between stories in this batch or with the rest of HEAD `{head_sha}` (wrong imports, divergent schemas, overridden triggers/routes, broken CLI/API contracts).
+5. **Infra, Config, SQL & Runbooks:** Misconfigured env/secrets/guards, test-vs-prod leak, or runbook step contradicting code.
+6. **Verification Gaps:** Tests that pass superficially (over-mocked, wrong assertion) while leaving a real production defect uncovered.
+
+## NOISE FILTER (CRITICAL)
+- Do NOT report style nits, cosmetic preferences, doc wording, or speculative "what-if" issues.
+- Report ONLY **CRITICAL**, **HIGH**, and genuinely impactful **MEDIUM** defects that you **verified directly in the current HEAD `{head_sha}` files** with exact `path:line`.
+- If a story has 0 CRITICAL, 0 HIGH, and 0 blocking MEDIUM findings, its verdict MUST be `APPROVED`.
+- Use `BLOCKED` ONLY for an unresolvable external/architectural blocker that cannot be fixed within this codebase.
+
+## REQUIRED OUTPUT FORMAT (respond in {communication_language}, concise, exact structure)
+
+# Review — {batch.batch_id}
+
+## Veredito por Story
+
+| Story | Veredito | Critical | High | Medium | Resumo |
+| :--- | :--- | :-: | :-: | :-: | :--- |
+| <story_id> | APPROVED ou CHANGES_REQUESTED ou BLOCKED | 0 | 0 | 0 | <1 frase objetiva> |
+
+(OBRIGATÓRIO: inclua EXATAMENTE UMA linha na tabela acima para CADA story deste lote: {expected_ids}.)
+
+## Achados Verificados
+
+(Se não houver nenhum achado CRITICAL/HIGH/MEDIUM verificado, escreva exatamente: `Nenhum achado CRITICAL, HIGH ou MEDIUM verificado no HEAD.`.)
+
+Para cada achado:
+### [CRITICAL|HIGH|MEDIUM] [<story_id>] Título curto — `caminho/arquivo:linha`
+- **Prova no HEAD:** <o que está literalmente no código atual>
+- **Impacto:** <falha real em produção / violação de AC / segurança>
+- **Correção cirúrgica:** <o que mudar em 1-3 linhas>
+"""
+
+
+def build_batch_fix_prompt(
+    *,
+    repo_path: str,
+    target_branch: str,
+    head_sha: str,
+    round_num: int,
+    findings: Sequence[ReviewFinding],
+    stories_to_fix: Sequence[StoryVerdict],
+    sprint_status_path: str = "_bmad-output/implementation-artifacts/sprint-status.yaml",
+    test_command: str = "",
+    suite_failure_output: str = "",
+    communication_language: str = "Português",
+    extra_rules: str = "",
+) -> str:
+    """Build a consolidated fix prompt for all verified findings from a review round."""
+    story_summary_lines = [
+        f"- `{v.short_id}` (`{v.key}`): {v.verdict} (C={v.critical}, H={v.high}, M={v.medium}) — {v.summary}"
+        for v in stories_to_fix
+    ]
+    finding_blocks = []
+    for i, f in enumerate(findings, 1):
+        finding_blocks.append(
+            f"### {i}. [{f.severity}] [{f.story_short_id}] {f.title} — `{f.location}`\n{f.body}"
+        )
+    findings_text = "\n\n".join(finding_blocks) if finding_blocks else "(Nenhum achado listado — veja a falha da suíte abaixo.)"
+    suite_block = (
+        f"\n## INTEGRATION TEST SUITE FAILURE TO RESOLVE\n```\n{suite_failure_output[-3000:]}\n```\n"
+        if suite_failure_output
+        else ""
+    )
+    test_instruction = (
+        f"Rode a suíte completa (`{test_command}`) e confirme 100% verde antes de commitar."
+        if test_command
+        else "Rode os testes relevantes dos módulos tocados e o linter/type-checker do projeto."
+    )
+    extra_section = f"\n## REPOSITORY-SPECIFIC SAFETY RULES\n{extra_rules.strip()}\n" if extra_rules.strip() else ""
+
+    return f"""Você é um engenheiro sênior corrigindo achados verificados de um batch code review no repositório `{repo_path}` (branch `{target_branch}`, HEAD `{head_sha}`, rodada #{round_num}).
+Comunique-se em {communication_language}.
+
+## REGRAS DE SEGURANÇA (OBRIGATÓRIAS)
+- **NÃO edite `{sprint_status_path}`.** A promoção de status é feita pelo orquestrador depois da re-verificação.
+- **NUNCA** rode `git add -A`, `git add .`, `git push`, `git reset --hard`, `git checkout --`, ou `git stash`.
+- Este repositório pode conter arquivos sujos ou não rastreados de outras sessões: **NUNCA** toque, limpe ou inclua arquivos fora do escopo destas correções.
+- Commite APENAS os arquivos que você alterou/criou por nome explícito (`git add <file1> <file2>` e `git commit --only <file1> <file2> -m "..."`).
+- **Higiene de credencial:** nunca materialize segredos/senhas/PII real em arquivo ou saída.
+{extra_section}
+## STORIES COM CHANGES_REQUESTED
+{chr(10).join(story_summary_lines) or '- (apenas falha da suíte de integração)'}
+
+## ACHADOS VERIFICADOS PARA CORRIGIR
+{findings_text}
+{suite_block}
+## PROTOCOLO DE CORREÇÃO
+1. Leia cada arquivo citado no HEAD atual e confirme a causa raiz de cada achado.
+2. Aplique correções cirúrgicas e completas (nunca use fallback silencioso que mascare erro).
+3. Adicione/atualize testes de regressão cobrindo cada achado corrigido.
+4. {test_instruction}
+5. Rode o linter/type-checker configurado no repositório sobre os arquivos tocados.
+6. Confira `git status --porcelain` e commite SOMENTE os arquivos alterados/criados por você com a mensagem:
+   `fix(review): resolve batch review round {round_num} findings`
+7. Ao final, liste os achados corrigidos, os arquivos commitados, o SHA do commit (`git rev-parse HEAD`) e imprima `BATCH_FIX_DONE`.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Strict fail-closed report parser
+# ---------------------------------------------------------------------------
+
+
+_VERDICT_HEADER_RE = re.compile(
+    r"^##\s+(?:veredito\s+por\s+story|verdict\s+by\s+story|story\s+verdicts?)\b",
+    re.I,
+)
+_FINDING_HEADING_RE = re.compile(
+    r"^###\s+\[?(CRITICAL|HIGH|MEDIUM)\]?\s+\[?([A-Za-z0-9_.-]+)\]?\s+(.+?)(?:\s+[—–-]\s+`?([^`\n]+?)`?)?\s*$",
+    re.I,
+)
+
+
+def _clean_cell(cell: str) -> str:
+    return cell.strip().strip("`").strip("*").strip()
+
+
+def _parse_int_cell(cell: str) -> int:
+    m = re.search(r"\d+", _clean_cell(cell))
+    return int(m.group(0)) if m else 0
+
+
+def _match_story_token(
+    token: str,
+    stories_by_key: dict[str, StoryReviewInput],
+    stories_by_short: dict[str, StoryReviewInput],
+) -> StoryReviewInput | None:
+    norm = _clean_cell(token).lower()
+    if not norm:
+        return None
+    if norm in stories_by_key:
+        return stories_by_key[norm]
+    if norm in stories_by_short:
+        return stories_by_short[norm]
+    # Handle cells like "111-2 (111-2-tabela)" or "Story 111-2"
+    for part in re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+", norm):
+        if part in stories_by_key:
+            return stories_by_key[part]
+        if part in stories_by_short:
+            return stories_by_short[part]
+    return None
+
+
+def parse_batch_review_report(
+    markdown: str,
+    batch: ReviewBatch,
+    *,
+    provider: str = "",
+    model: str = "",
+    round_num: int = 1,
+) -> ParsedBatchReport:
+    """Parse ``## Veredito por Story`` and ``## Achados Verificados`` fail-closed."""
+    stories_by_key = {s.key.lower(): s for s in batch.stories}
+    stories_by_short = {s.short_id.lower(): s for s in batch.stories}
+
+    lines = markdown.splitlines()
+    table_found = False
+    in_verdict_section = False
+    in_findings_section = False
+
+    raw_verdicts: dict[str, StoryVerdict] = {}
+    findings: list[ReviewFinding] = []
+    warnings: list[str] = []
+
+    current_finding_header: tuple[str, StoryReviewInput, str, str] | None = None
+    current_finding_body: list[str] = []
+
+    def _flush_finding() -> None:
+        nonlocal current_finding_header, current_finding_body
+        if current_finding_header is not None:
+            sev, story, title, location = current_finding_header
+            findings.append(
+                ReviewFinding(
+                    severity=sev,
+                    story_key=story.key,
+                    story_short_id=story.short_id,
+                    title=title,
+                    location=location,
+                    body="\n".join(current_finding_body).strip(),
+                    batch_id=batch.batch_id,
+                    round_num=round_num,
+                )
+            )
+        current_finding_header = None
+        current_finding_body = []
+
+    for line in lines:
+        stripped = line.strip()
+        if _VERDICT_HEADER_RE.match(stripped):
+            _flush_finding()
+            table_found = True
+            in_verdict_section = True
+            in_findings_section = False
+            continue
+        if re.match(r"^##\s+(?:achados\s+verificados|verified\s+findings|findings)\b", stripped, re.I):
+            _flush_finding()
+            in_verdict_section = False
+            in_findings_section = True
+            continue
+        if stripped.startswith("## "):
+            _flush_finding()
+            in_verdict_section = False
+            in_findings_section = False
+            continue
+
+        if in_verdict_section and stripped.startswith("|") and stripped.endswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) < 5:
+                continue
+            first_clean = _clean_cell(cells[0]).lower()
+            if first_clean in ("story", "história", "historia") or set(first_clean) <= {"-", ":", " "}:
+                continue
+            story = _match_story_token(cells[0], stories_by_key, stories_by_short)
+            if story is None:
+                warnings.append(f"unmatched story row in {batch.batch_id}: {cells[0]!r}")
+                continue
+            raw_v = _clean_cell(cells[1]).upper().replace(" ", "_")
+            if raw_v not in ("APPROVED", "CHANGES_REQUESTED", "BLOCKED"):
+                warnings.append(f"unrecognized verdict {cells[1]!r} for {story.key}; fail-closed as ERROR")
+                raw_v = "ERROR"
+            crit = _parse_int_cell(cells[2])
+            high = _parse_int_cell(cells[3])
+            med = _parse_int_cell(cells[4])
+            summary = cells[5].strip() if len(cells) >= 6 else ""
+            if raw_v == "APPROVED" and (crit > 0 or high > 0):
+                warnings.append(
+                    f"{story.key} marked APPROVED with C={crit}/H={high}; overridden to CHANGES_REQUESTED"
+                )
+                raw_v = "CHANGES_REQUESTED"
+            raw_verdicts[story.key] = StoryVerdict(
+                key=story.key,
+                short_id=story.short_id,
+                verdict=raw_v,
+                critical=crit,
+                high=high,
+                medium=med,
+                summary=summary,
+                batch_id=batch.batch_id,
+                provider=provider,
+                model=model,
+                round_num=round_num,
+            )
+
+        elif in_findings_section:
+            fm = _FINDING_HEADING_RE.match(stripped)
+            if fm:
+                _flush_finding()
+                sev = fm.group(1).upper()
+                story_tok = fm.group(2)
+                title = fm.group(3).strip()
+                loc = (fm.group(4) or "").strip()
+                story = _match_story_token(story_tok, stories_by_key, stories_by_short)
+                if story is None and len(batch.stories) == 1:
+                    story = batch.stories[0]
+                if story is not None:
+                    current_finding_header = (sev, story, title, loc)
+                    current_finding_body = []
+                else:
+                    warnings.append(f"finding heading references unknown story {story_tok!r}")
+            elif current_finding_header is not None:
+                current_finding_body.append(line)
+
+    _flush_finding()
+
+    # Cross-check: any CRITICAL/HIGH finding heading overrides an accidental APPROVED row.
+    blocking_by_story: dict[str, tuple[int, int]] = {}
+    for f in findings:
+        c, h = blocking_by_story.get(f.story_key, (0, 0))
+        if f.severity == "CRITICAL":
+            c += 1
+        elif f.severity == "HIGH":
+            h += 1
+        blocking_by_story[f.story_key] = (c, h)
+
+    for k, (fc, fh) in blocking_by_story.items():
+        if k in raw_verdicts and (fc > 0 or fh > 0):
+            v = raw_verdicts[k]
+            if v.verdict == "APPROVED" or v.critical < fc or v.high < fh:
+                new_verdict = "CHANGES_REQUESTED" if v.verdict == "APPROVED" else v.verdict
+                if v.verdict == "APPROVED":
+                    warnings.append(
+                        f"{k} had verified CRITICAL/HIGH findings in body; overridden to CHANGES_REQUESTED"
+                    )
+                raw_verdicts[k] = StoryVerdict(
+                    key=v.key,
+                    short_id=v.short_id,
+                    verdict=new_verdict,
+                    critical=max(v.critical, fc),
+                    high=max(v.high, fh),
+                    medium=v.medium,
+                    summary=v.summary,
+                    batch_id=v.batch_id,
+                    provider=v.provider,
+                    model=v.model,
+                    round_num=v.round_num,
+                )
+
+    missing_keys: list[str] = []
+    for s in batch.stories:
+        if s.key not in raw_verdicts:
+            missing_keys.append(s.key)
+            raw_verdicts[s.key] = StoryVerdict(
+                key=s.key,
+                short_id=s.short_id,
+                verdict="MISSING",
+                critical=0,
+                high=0,
+                medium=0,
+                summary=f"Story omitida na tabela de veredito do lote {batch.batch_id}",
+                batch_id=batch.batch_id,
+                provider=provider,
+                model=model,
+                round_num=round_num,
+            )
+
+    return ParsedBatchReport(
+        table_found=table_found,
+        verdicts=raw_verdicts,
+        findings=tuple(findings),
+        missing_keys=tuple(missing_keys),
+        warnings=tuple(warnings),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Provider subprocess execution (read-only reviewers + fix agent)
+# ---------------------------------------------------------------------------
+
+
+def build_review_command(spec: ProviderSpec, codex_out_path: Path | None = None) -> list[str]:
+    """Construct a read-only CLI command for ``agy``, ``claude``, or ``codex``."""
+    if spec.harness == "claude":
+        cmd = [
+            "claude",
+            "-p",
+            "--model",
+            spec.model,
+            "--output-format",
+            "text",
+            "--no-session-persistence",
+            "--disallowedTools",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "--dangerously-skip-permissions",
+        ]
+        if spec.effort:
+            cmd[4:4] = ["--effort", spec.effort]
+        return cmd
+
+    if spec.harness == "codex":
+        cmd = [
+            "codex",
+            "exec",
+            "-s",
+            "read-only",
+            "-c",
+            f"model={spec.model}",
+        ]
+        if spec.effort:
+            cmd.extend(["-c", f"model_reasoning_effort={spec.effort}"])
+        if codex_out_path is not None:
+            cmd.extend(["-o", str(codex_out_path)])
+        cmd.append("-")
+        return cmd
+
+    if spec.harness == "agy":
+        cmd = [
+            "agy",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--input-format",
+            "text",
+            "--output-format",
+            "text",
+            "--model",
+            spec.model,
+        ]
+        if spec.effort:
+            cmd.extend(["--effort", spec.effort])
+        return cmd
+
+    raise ValueError(f"Unsupported review harness: {spec.harness!r}")
+
+
+def build_fix_command(harness: str, model: str, effort: str = "") -> list[str]:
+    """Construct a write-capable CLI command for the consolidated fix agent."""
+    h = harness.strip().lower()
+    if h not in VALID_HARNESSES:
+        raise ValueError(f"Unsupported fix harness: {harness!r}")
+    m = model.strip() or DEFAULT_FIX_MODELS[h]
+    eff = effort.strip() or DEFAULT_FIX_EFFORT[h]
+
+    if h == "agy":
+        cmd = [
+            "agy",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--input-format",
+            "text",
+            "--output-format",
+            "text",
+            "--model",
+            m,
+        ]
+        if eff:
+            cmd.extend(["--effort", eff])
+        return cmd
+
+    if h == "claude":
+        cmd = [
+            "claude",
+            "-p",
+            "--model",
+            m,
+            "--output-format",
+            "text",
+            "--no-session-persistence",
+            "--dangerously-skip-permissions",
+        ]
+        if eff:
+            cmd[4:4] = ["--effort", eff]
+        return cmd
+
+    # codex
+    cmd = [
+        "codex",
+        "--yolo",
+        "exec",
+        "-c",
+        f"model={m}",
+    ]
+    if eff:
+        cmd.extend(["-c", f"model_reasoning_effort={eff}"])
+    cmd.append("-")
+    return cmd
+
+
+ReviewRunner = Callable[[ProviderSpec, str, Path, str, int], tuple[int, str, str]]
+FixRunner = Callable[[str, str, str, Path, int], tuple[int, str, str]]
+
+
+def default_review_runner(
+    spec: ProviderSpec,
+    prompt: str,
+    repo_path: Path,
+    batch_id: str,
+    attempt: int,
+    round_dir: Path | None = None,
+) -> tuple[int, str, str]:
+    tmp_out: Path | None = None
+    if spec.harness == "codex" and round_dir is not None:
+        tmp_out = round_dir / f"{batch_id}.codex.attempt{attempt}.md"
+        if tmp_out.exists():
+            tmp_out.unlink()
+    cmd = build_review_command(spec, codex_out_path=tmp_out)
+    proc = subprocess.run(
+        cmd,
+        input=prompt,
+        cwd=str(repo_path),
+        text=True,
+        capture_output=True,
+        timeout=spec.timeout,
+    )
+    if tmp_out is not None and tmp_out.exists():
+        stdout = tmp_out.read_text(encoding="utf-8", errors="replace").strip()
+    else:
+        stdout = (proc.stdout or "").strip()
+    return proc.returncode, stdout, (proc.stderr or "")
+
+
+def default_fix_runner(
+    harness: str,
+    model: str,
+    prompt: str,
+    repo_path: Path,
+    timeout: int,
+) -> tuple[int, str, str]:
+    cmd = build_fix_command(harness, model)
+    proc = subprocess.run(
+        cmd,
+        input=prompt,
+        cwd=str(repo_path),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+    return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "")
+
+
+# ---------------------------------------------------------------------------
+# Round execution with fallback & resumable cache
+# ---------------------------------------------------------------------------
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _provider_attempt_order(
+    batch: ReviewBatch,
+    pools: Sequence[ProviderSpec],
+    fallbacks: Sequence[ProviderSpec],
+) -> list[ProviderSpec]:
+    ordered: list[ProviderSpec] = []
+    if pools:
+        start = batch.primary_provider_idx % len(pools)
+        for i in range(len(pools)):
+            ordered.append(pools[(start + i) % len(pools)])
+    for fb in fallbacks:
+        if not any(p.harness == fb.harness and p.model == fb.model for p in ordered):
+            ordered.append(fb)
+    return ordered
+
+
+def _cached_header_matches(text: str, head_sha: str) -> tuple[bool, str, str]:
+    m = re.match(
+        r"<!--\s*reviewed_by=(\S+)\s+model=(\S+)\s+head=(\S+)\s+round=(\d+)\s*-->",
+        text.lstrip(),
+    )
+    if not m:
+        return False, "", ""
+    return m.group(3) == head_sha, m.group(1), m.group(2)
+
+
+def run_review_round(
+    *,
+    batches: Sequence[ReviewBatch],
+    config: BatchReviewConfig,
+    head_sha: str,
+    round_num: int,
+    round_dir: Path,
+    prior_findings: Sequence[ReviewFinding] = (),
+    fix_commit_range: str = "",
+    suite_status_note: str = "",
+    review_runner: ReviewRunner | None = None,
+    retry_delay_seconds: float = 2.0,
+) -> tuple[dict[str, dict], dict[str, StoryVerdict], list[ReviewFinding]]:
+    """Execute all review batches for one round in parallel with fallback."""
+    round_dir.mkdir(parents=True, exist_ok=True)
+    progress_path = round_dir / "progress.json"
+    repo_path = Path(config.repo_path)
+    pools = config.providers
+    fallbacks = config.fallback_providers
+
+    progress: dict = {
+        "round": round_num,
+        "head": head_sha,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "providers": [p.label() for p in pools],
+        "fallbacks": [p.label() for p in fallbacks],
+        "batches": {
+            b.batch_id: {
+                "status": "queued",
+                "primary": pools[b.primary_provider_idx % len(pools)].label(),
+                "stories": [s.key for s in b.stories],
+            }
+            for b in batches
+        },
+    }
+    _write_json_atomic(progress_path, progress)
+
+    def _run_one(batch: ReviewBatch) -> tuple[dict, ParsedBatchReport]:
+        out_md = round_dir / f"{batch.batch_id}.md"
+        out_err = round_dir / f"{batch.batch_id}.err"
+
+        # Resumable cache — only valid for the exact same HEAD and complete parse.
+        if out_md.exists():
+            cached = out_md.read_text(encoding="utf-8", errors="replace")
+            head_ok, c_prov, c_model = _cached_header_matches(cached, head_sha)
+            if head_ok:
+                parsed = parse_batch_review_report(
+                    cached, batch, provider=c_prov, model=c_model, round_num=round_num
+                )
+                if parsed.table_found and not parsed.missing_keys:
+                    return (
+                        {
+                            "batch": batch.batch_id,
+                            "status": "skipped_existing",
+                            "provider": c_prov,
+                            "model": c_model,
+                            "duration_s": 0.0,
+                            "bytes": len(cached),
+                        },
+                        parsed,
+                    )
+
+        batch_keys = {s.key for s in batch.stories}
+        batch_prior = [f for f in prior_findings if f.story_key in batch_keys]
+        prompt = build_batch_review_prompt(
+            batch,
+            repo_path=str(repo_path),
+            head_sha=head_sha,
+            communication_language=config.communication_language,
+            round_num=round_num,
+            prior_findings=batch_prior,
+            fix_commit_range=fix_commit_range,
+            suite_status_note=suite_status_note,
+            extra_rules=config.extra_rules,
+        )
+        (round_dir / f"{batch.batch_id}.prompt.txt").write_text(prompt, encoding="utf-8")
+
+        attempt_specs = _provider_attempt_order(batch, pools, fallbacks)
+        t0 = time.monotonic()
+        err_logs: list[str] = []
+        last_rc = -1
+        last_parsed: ParsedBatchReport | None = None
+
+        for attempt, spec in enumerate(attempt_specs, 1):
+            try:
+                if review_runner is not None:
+                    rc, stdout, stderr = review_runner(
+                        spec, prompt, repo_path, batch.batch_id, attempt
+                    )
+                else:
+                    rc, stdout, stderr = default_review_runner(
+                        spec, prompt, repo_path, batch.batch_id, attempt, round_dir=round_dir
+                    )
+                last_rc = rc
+                err_logs.append(f"[provider={spec.label()} attempt={attempt} rc={rc}]\n{stderr}")
+                parsed = parse_batch_review_report(
+                    stdout,
+                    batch,
+                    provider=spec.harness,
+                    model=spec.model,
+                    round_num=round_num,
+                )
+                last_parsed = parsed
+                if rc == 0 and parsed.table_found and not parsed.missing_keys:
+                    header = (
+                        f"<!-- reviewed_by={spec.harness} model={spec.model} "
+                        f"head={head_sha} round={round_num} -->\n"
+                    )
+                    out_md.write_text(header + stdout + "\n", encoding="utf-8")
+                    out_err.write_text("\n".join(err_logs), encoding="utf-8")
+                    return (
+                        {
+                            "batch": batch.batch_id,
+                            "status": "ok",
+                            "provider": spec.harness,
+                            "model": spec.model,
+                            "attempt": attempt,
+                            "duration_s": round(time.monotonic() - t0, 1),
+                            "bytes": len(stdout),
+                            "warnings": list(parsed.warnings),
+                        },
+                        parsed,
+                    )
+                if stdout:
+                    (round_dir / f"{batch.batch_id}.{spec.harness}.attempt{attempt}.out").write_text(
+                        stdout + "\n", encoding="utf-8"
+                    )
+                err_logs.append(
+                    f"[parse_check table_found={parsed.table_found} missing={list(parsed.missing_keys)}]"
+                )
+            except subprocess.TimeoutExpired:
+                last_rc = 124
+                err_logs.append(
+                    f"[provider={spec.label()} attempt={attempt} TIMEOUT {spec.timeout}s]"
+                )
+            except Exception as exc:  # noqa: BLE001 - provider errors trigger fallback
+                last_rc = -1
+                err_logs.append(
+                    f"[provider={spec.label()} attempt={attempt} EXCEPTION {type(exc).__name__}: {exc}]"
+                )
+            if attempt < len(attempt_specs) and retry_delay_seconds > 0:
+                time.sleep(retry_delay_seconds)
+
+        out_err.write_text("\n".join(err_logs), encoding="utf-8")
+        # Fail-closed verdicts for every story in a failed batch.
+        if last_parsed is not None and last_parsed.table_found:
+            # Keep parsed findings/verdicts for any non-approved stories, but ensure missing stay MISSING.
+            failed_verdicts: dict[str, StoryVerdict] = {}
+            for s in batch.stories:
+                prev = last_parsed.verdicts.get(s.key)
+                if prev and prev.verdict in ("CHANGES_REQUESTED", "BLOCKED", "MISSING"):
+                    failed_verdicts[s.key] = prev
+                else:
+                    failed_verdicts[s.key] = StoryVerdict(
+                        key=s.key,
+                        short_id=s.short_id,
+                        verdict="ERROR",
+                        critical=0,
+                        high=0,
+                        medium=0,
+                        summary=f"Lote {batch.batch_id} incompleto/falhou em todos os providers (rc={last_rc})",
+                        batch_id=batch.batch_id,
+                        provider="",
+                        model="",
+                        round_num=round_num,
+                    )
+            fail_parsed = ParsedBatchReport(
+                table_found=False,
+                verdicts=failed_verdicts,
+                findings=last_parsed.findings,
+                missing_keys=last_parsed.missing_keys,
+                warnings=last_parsed.warnings,
+            )
+        else:
+            fail_parsed = ParsedBatchReport(
+                table_found=False,
+                verdicts={
+                    s.key: StoryVerdict(
+                        key=s.key,
+                        short_id=s.short_id,
+                        verdict="ERROR",
+                        critical=0,
+                        high=0,
+                        medium=0,
+                        summary=f"Lote {batch.batch_id} falhou em todos os providers (rc={last_rc})",
+                        batch_id=batch.batch_id,
+                        provider="",
+                        model="",
+                        round_num=round_num,
+                    )
+                    for s in batch.stories
+                },
+                findings=(),
+                missing_keys=tuple(s.key for s in batch.stories),
+            )
+        return (
+            {
+                "batch": batch.batch_id,
+                "status": "failed",
+                "rc": last_rc,
+                "duration_s": round(time.monotonic() - t0, 1),
+            },
+            fail_parsed,
+        )
+
+    # Create one ThreadPoolExecutor per primary provider pool so each provider
+    # respects its own concurrency cap independently.
+    executors = [
+        concurrent.futures.ThreadPoolExecutor(max_workers=max(1, p.workers))
+        for p in pools
+    ]
+    batch_results: dict[str, dict] = {}
+    verdicts_out: dict[str, StoryVerdict] = {}
+    findings_out: list[ReviewFinding] = []
+    futs: dict[concurrent.futures.Future, ReviewBatch] = {}
+    try:
+        for batch in batches:
+            pool_idx = batch.primary_provider_idx % len(executors)
+            progress["batches"][batch.batch_id]["status"] = "running"
+            futs[executors[pool_idx].submit(_run_one, batch)] = batch
+        _write_json_atomic(progress_path, progress)
+
+        for fut in concurrent.futures.as_completed(futs):
+            batch = futs[fut]
+            res, parsed = fut.result()
+            batch_results[batch.batch_id] = res
+            progress["batches"][batch.batch_id].update(res)
+            _write_json_atomic(progress_path, progress)
+            verdicts_out.update(parsed.verdicts)
+            findings_out.extend(parsed.findings)
+            done = len(batch_results)
+            print(
+                f"batch_review R{round_num} [{done}/{len(batches)}] {batch.batch_id} "
+                f"({res.get('provider') or 'none'}): {res['status']} in {res.get('duration_s')}s",
+                flush=True,
+            )
+    finally:
+        for ex in executors:
+            ex.shutdown(wait=True)
+
+    progress["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    _write_json_atomic(progress_path, progress)
+    return batch_results, verdicts_out, findings_out
+
+
+# ---------------------------------------------------------------------------
+# Suite check & sprint-status promotion
+# ---------------------------------------------------------------------------
+
+
+def run_test_suite(
+    repo: str | Path,
+    test_command: str,
+    timeout: int = 1800,
+) -> tuple[bool, str, str]:
+    """Run ``test_command`` and verify HEAD did not drift mid-run."""
+    if not test_command.strip():
+        return True, _git_out(repo, "rev-parse", "HEAD"), ""
+    before_head = _git_out(repo, "rev-parse", "HEAD")
+    try:
+        proc = subprocess.run(
+            test_command,
+            shell=True,
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, before_head, f"suite exception: {type(exc).__name__}: {exc}"
+    after_head = _git_out(repo, "rev-parse", "HEAD")
+    output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    if proc.returncode != 0:
+        if not output:
+            output = f"command `{test_command}` exited with code {proc.returncode} (no stdout/stderr)"
+        return False, after_head, output
+    if before_head != after_head:
+        return False, after_head, f"HEAD drifted during test suite ({before_head[:8]} -> {after_head[:8]})"
+    return True, after_head, output
+
+
+def promote_approved_stories(
+    repo: str | Path,
+    sprint_status_rel: str,
+    approved_keys: Sequence[str],
+    *,
+    epic_key: str = "batch-review",
+) -> tuple[list[str], str]:
+    """Promote verified ``APPROVED`` stories to ``done`` in ``sprint-status.yaml``."""
+    keys = list(dict.fromkeys(approved_keys))
+    if not keys:
+        return [], ""
+    repo_path = Path(repo)
+    ss_full = repo_path / sprint_status_rel
+    if not ss_full.is_file():
+        return [], f"{sprint_status_rel} not found"
+    original = ss_full.read_text(encoding="utf-8")
+    lines = original.splitlines(keepends=True)
+    today = date.today().isoformat()
+    new_lines, marked = mark_stories_done(lines, keys, today, "done")
+    if not marked:
+        return [], "no matching keys in sprint-status.yaml"
+    new_text = "".join(new_lines)
+    if new_text == original:
+        return marked, ""
+    ss_full.write_text(new_text, encoding="utf-8")
+    try:
+        yaml.safe_load(new_text)
+    except Exception as exc:  # noqa: BLE001
+        ss_full.write_text(original, encoding="utf-8")
+        return [], f"sprint-status became invalid YAML ({exc}); reverted"
+
+    add = _git(repo_path, "add", sprint_status_rel)
+    if add.returncode != 0:
+        _git(repo_path, "restore", "--staged", "--worktree", sprint_status_rel)
+        return [], add.stderr.strip()
+    msg = f"chore(sprint): {epic_key} batch-review -> done ({len(marked)} stories)"
+    commit = _git(repo_path, "commit", "--only", sprint_status_rel, "-m", msg)
+    if commit.returncode != 0 and "nothing to commit" not in (commit.stdout + commit.stderr).lower():
+        _git(repo_path, "restore", "--staged", "--worktree", sprint_status_rel)
+        return [], (commit.stderr or commit.stdout).strip()
+    return marked, ""
+
+
+# ---------------------------------------------------------------------------
+# Consolidated report generation
+# ---------------------------------------------------------------------------
+
+
+def render_consolidated_report(summary: dict) -> str:
+    """Render a concise human-readable Markdown report of the batch review run."""
+    lines = [
+        "# BMAD Epic Waves — Relatório de Batch Code Review",
+        "",
+        f"- **HEAD final:** `{summary.get('final_head', '')[:12]}`",
+        f"- **Stories avaliadas:** {summary.get('total_stories', 0)}",
+        f"- **APPROVED:** {len(summary.get('approved', []))}",
+        f"- **CHANGES_REQUESTED:** {len(summary.get('changes_requested', []))}",
+        f"- **BLOCKED:** {len(summary.get('blocked', []))}",
+        f"- **ERROR/MISSING:** {len(summary.get('errored', []))}",
+        f"- **Rodadas executadas:** {len(summary.get('rounds', []))}",
+        f"- **Commits de correção:** {', '.join(f'`{c[:10]}`' for c in summary.get('fix_commits', [])) or 'nenhum'}",
+        f"- **Suíte de testes:** {summary.get('suite_status', 'não executada')}",
+        f"- **Promovidas para `done`:** {len(summary.get('promoted_done', []))}",
+        "",
+    ]
+    if summary.get("halt_reason"):
+        lines.extend([f"> **Atenção (fail-closed):** {summary['halt_reason']}", ""])
+
+    lines.extend([
+        "## Veredito Final por Story",
+        "",
+        "| Story | Veredito | Critical | High | Medium | Rodada | Provider | Resumo |",
+        "| :--- | :--- | :-: | :-: | :-: | :-: | :--- | :--- |",
+    ])
+    for v in summary.get("verdicts", {}).values():
+        lines.append(
+            f"| `{v['short_id']}` | **{v['verdict']}** | {v['critical']} | {v['high']} | {v['medium']} "
+            f"| R{v['round_num']} | `{v['provider']}:{v['model']}` | {v['summary']} |"
+        )
+
+    open_findings = summary.get("open_findings", [])
+    lines.extend(["", "## Achados em Aberto", ""])
+    if not open_findings:
+        lines.append("Nenhum achado CRITICAL, HIGH ou MEDIUM em aberto.")
+    else:
+        for f in open_findings:
+            lines.append(
+                f"### [{f['severity']}] [{f['story_short_id']}] {f['title']} — `{f['location']}`"
+            )
+            if f.get("body"):
+                lines.append(f["body"])
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# End-to-end orchestrator
+# ---------------------------------------------------------------------------
+
+
+def execute_batch_review(
+    config: BatchReviewConfig,
+    *,
+    epic_key: str = "batch-review",
+    review_runner: ReviewRunner | None = None,
+    fix_runner: FixRunner | None = None,
+    retry_delay_seconds: float = 2.0,
+) -> dict:
+    """Run the full deferred batch-review (+ optional fix/re-verify) pipeline."""
+    repo_path = Path(config.repo_path).resolve()
+    if not config.story_keys:
+        return {
+            "ran": False,
+            "all_approved": True,
+            "total_stories": 0,
+            "approved": [],
+            "changes_requested": [],
+            "blocked": [],
+            "errored": [],
+            "pending_review": [],
+            "promoted_done": [],
+            "fix_commits": [],
+            "rounds": [],
+            "verdicts": {},
+            "open_findings": [],
+            "report_path": "",
+            "summary_path": "",
+            "suite_green": None,
+            "verified_head": "",
+            "halt_reason": "",
+        }
+
+    if not config.providers:
+        pools, fallbacks = resolve_review_providers(
+            max_parallel=config.max_parallel,
+        )
+        config.providers = pools
+        config.fallback_providers = fallbacks
+
+    if config.output_dir:
+        out_dir = Path(config.output_dir)
+        if not out_dir.is_absolute():
+            out_dir = (repo_path / out_dir).resolve()
+    else:
+        safe_epic = re.sub(r"[^A-Za-z0-9._-]+", "-", str(epic_key or "batch-review"))
+        out_dir = Path(tempfile.gettempdir()) / "tea-epic-waves" / f"batch-review-{safe_epic}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # If the user explicitly placed output_dir inside repo_path, exclude it
+    # from working-tree mutation checks so writing reports does not trip fail-closed.
+    ignore_prefixes: tuple[str, ...] = ()
+    try:
+        rel_out = out_dir.resolve().relative_to(repo_path)
+        ignore_prefixes = (rel_out.as_posix(),)
+    except ValueError:
+        ignore_prefixes = ()
+
+    stories = discover_story_review_inputs(
+        repo_path,
+        config.story_keys,
+        implementation_artifacts_dir=config.implementation_artifacts_dir,
+        run_base_head=config.run_base_head,
+        merged_tips=config.merged_tips,
+    )
+    stories_by_key = {s.key: s for s in stories}
+
+    rounds_log: list[dict] = []
+    final_verdicts: dict[str, StoryVerdict] = {}
+    findings_by_story: dict[str, list[ReviewFinding]] = {}
+    fix_commits: list[str] = []
+    halt_reason = ""
+    suite_green: bool | None = None
+    verified_head = ""
+    suite_failure_output = ""
+    suite_status_note = ""
+
+    # When tests were deferred during waves, measure the merged tree upfront so
+    # reviewers and the fix agent have ground-truth integration test status.
+    if config.defer_tests and config.test_command:
+        if config.lock_owner:
+            heartbeat_main_repo_lock(str(repo_path), config.lock_owner)
+        ok, sha, out = run_test_suite(repo_path, config.test_command, timeout=config.test_timeout)
+        suite_green = ok
+        verified_head = sha if ok else ""
+        if ok:
+            suite_status_note = f"Full test suite (`{config.test_command}`) PASSED at HEAD `{sha[:12]}`."
+        else:
+            suite_failure_output = out
+            suite_status_note = (
+                f"Full test suite (`{config.test_command}`) FAILED at HEAD `{sha[:12]}`:\n"
+                f"```\n{out[-1500:]}\n```"
+            )
+        print(
+            f"batch_review: pre-review suite ({config.test_command}) -> {'GREEN' if ok else 'RED'} at {sha[:8]}",
+            flush=True,
+        )
+
+    pending_story_keys = [s.key for s in stories]
+    prior_findings: list[ReviewFinding] = []
+    fix_commit_range = ""
+
+    max_rounds = max(1, int(config.max_rounds))
+    for round_num in range(1, max_rounds + 1):
+        if config.lock_owner:
+            heartbeat_main_repo_lock(str(repo_path), config.lock_owner)
+
+        head_sha = _git_out(repo_path, "rev-parse", "HEAD")
+        before_snap = snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes)
+
+        round_stories = [stories_by_key[k] for k in pending_story_keys if k in stories_by_key]
+        batches = plan_review_batches(
+            round_stories,
+            max_stories=config.max_stories_per_batch,
+            num_providers=len(config.providers),
+        )
+        round_dir = out_dir / f"round-{round_num}"
+        batch_results, round_verdicts, round_findings = run_review_round(
+            batches=batches,
+            config=config,
+            head_sha=head_sha[:12],
+            round_num=round_num,
+            round_dir=round_dir,
+            prior_findings=prior_findings,
+            fix_commit_range=fix_commit_range,
+            suite_status_note=suite_status_note,
+            review_runner=review_runner,
+            retry_delay_seconds=retry_delay_seconds,
+        )
+
+        after_snap = snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes)
+        mutated, mut_reason = tree_mutated(before_snap, after_snap)
+
+        final_verdicts.update(round_verdicts)
+        for s in round_stories:
+            findings_by_story[s.key] = []
+        for f in round_findings:
+            findings_by_story.setdefault(f.story_key, []).append(f)
+
+        round_summary = {
+            "round": round_num,
+            "head": head_sha,
+            "stories_reviewed": [s.key for s in round_stories],
+            "batches": batch_results,
+            "approved": sorted(k for k, v in round_verdicts.items() if v.verdict == "APPROVED"),
+            "changes_requested": sorted(k for k, v in round_verdicts.items() if v.verdict == "CHANGES_REQUESTED"),
+            "blocked": sorted(k for k, v in round_verdicts.items() if v.verdict == "BLOCKED"),
+            "errored": sorted(k for k, v in round_verdicts.items() if v.verdict in ("ERROR", "MISSING")),
+            "findings_count": len(round_findings),
+            "tree_mutated": mutated,
+            "tree_mutation_reason": mut_reason,
+        }
+        rounds_log.append(round_summary)
+
+        if mutated:
+            halt_reason = f"read-only reviewer mutated working tree in round {round_num}: {mut_reason}"
+            print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
+            break
+
+        changes_keys = sorted(k for k, v in final_verdicts.items() if v.verdict == "CHANGES_REQUESTED")
+        blocked_keys = sorted(k for k, v in final_verdicts.items() if v.verdict == "BLOCKED")
+        errored_keys = sorted(k for k, v in final_verdicts.items() if v.verdict in ("ERROR", "MISSING"))
+
+        # Check if everything is clean and green!
+        needs_suite_fix = suite_green is False
+        if not changes_keys and not blocked_keys and not errored_keys and not needs_suite_fix:
+            print(f"batch_review: Round {round_num} — 100% APPROVED ({len(final_verdicts)} stories).", flush=True)
+            break
+
+        # Stop if auto-fix is disabled, we hit max_rounds, or nothing actionable for fix agent.
+        if not config.auto_fix or round_num >= max_rounds or (not changes_keys and not needs_suite_fix):
+            break
+
+        # Run consolidated fix agent for CHANGES_REQUESTED stories (and/or red suite).
+        if config.lock_owner:
+            heartbeat_main_repo_lock(str(repo_path), config.lock_owner)
+
+        actionable_findings = [
+            f for k in changes_keys for f in findings_by_story.get(k, [])
+        ]
+        stories_needing_fix = [final_verdicts[k] for k in changes_keys]
+        fix_prompt = build_batch_fix_prompt(
+            repo_path=str(repo_path),
+            target_branch=config.target_branch,
+            head_sha=head_sha[:12],
+            round_num=round_num,
+            findings=actionable_findings,
+            stories_to_fix=stories_needing_fix,
+            sprint_status_path=config.sprint_status_path,
+            test_command=config.test_command,
+            suite_failure_output=suite_failure_output if needs_suite_fix else "",
+            communication_language=config.communication_language,
+            extra_rules=config.extra_rules,
+        )
+        (round_dir / "fix.prompt.txt").write_text(fix_prompt, encoding="utf-8")
+
+        pre_fix_snap = snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes)
+        fix_model = config.fix_model or DEFAULT_FIX_MODELS[config.fix_harness]
+        print(
+            f"batch_review: Round {round_num} -> running fix agent ({config.fix_harness}:{fix_model}) "
+            f"for {len(changes_keys)} stories ({len(actionable_findings)} findings)...",
+            flush=True,
+        )
+        try:
+            if fix_runner is not None:
+                f_rc, f_stdout, f_stderr = fix_runner(
+                    config.fix_harness, fix_model, fix_prompt, repo_path, config.fix_timeout
+                )
+            else:
+                f_rc, f_stdout, f_stderr = default_fix_runner(
+                    config.fix_harness, fix_model, fix_prompt, repo_path, config.fix_timeout
+                )
+        except subprocess.TimeoutExpired:
+            halt_reason = f"fix agent timed out after {config.fix_timeout}s in round {round_num}"
+            print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
+            break
+
+        (round_dir / "fix.out.txt").write_text(f_stdout + "\n", encoding="utf-8")
+        if f_stderr:
+            (round_dir / "fix.err.txt").write_text(f_stderr, encoding="utf-8")
+
+        post_fix_snap = snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes)
+        if f_rc != 0:
+            halt_reason = f"fix agent exited non-zero (rc={f_rc}) in round {round_num}"
+            print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
+            break
+        if post_fix_snap.head == pre_fix_snap.head:
+            halt_reason = f"fix agent produced no commit in round {round_num}"
+            print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
+            break
+        if not is_ancestor(str(repo_path), pre_fix_snap.head):
+            halt_reason = f"fix agent rewrote history in round {round_num}"
+            print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
+            break
+        new_dirty = sorted(post_fix_snap.status_lines - pre_fix_snap.status_lines)
+        if new_dirty:
+            halt_reason = f"fix agent left uncommitted changes in round {round_num}: {new_dirty[:10]}"
+            print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
+            break
+
+        fix_range = f"{pre_fix_snap.head}..{post_fix_snap.head}"
+        fix_changed = [
+            f
+            for f in _git(repo_path, "diff", "--name-only", fix_range).stdout.splitlines()
+            if f.strip()
+        ]
+        norm_ss = config.sprint_status_path.strip("/")
+        if any(f.strip("/") == norm_ss for f in fix_changed):
+            halt_reason = f"fix agent modified {config.sprint_status_path} in round {round_num}"
+            print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
+            break
+
+        fix_commits.append(post_fix_snap.head)
+        round_summary["fix_commit"] = post_fix_snap.head
+        round_summary["fix_changed_files"] = fix_changed
+
+        # Deterministically verify test_command after the fix commit.
+        if config.test_command:
+            ok, sha, out = run_test_suite(repo_path, config.test_command, timeout=config.test_timeout)
+            suite_green = ok
+            verified_head = sha if ok else ""
+            round_summary["post_fix_suite_green"] = ok
+            if ok:
+                suite_failure_output = ""
+                suite_status_note = f"Post-fix test suite (`{config.test_command}`) PASSED at HEAD `{sha[:12]}`."
+            else:
+                suite_failure_output = out
+                suite_status_note = (
+                    f"Post-fix test suite (`{config.test_command}`) FAILED at HEAD `{sha[:12]}`:\n"
+                    f"```\n{out[-1500:]}\n```"
+                )
+            print(
+                f"batch_review: post-fix suite -> {'GREEN' if ok else 'RED'} at {sha[:8]}",
+                flush=True,
+            )
+
+        # Next round verifies every CHANGES_REQUESTED story PLUS any previously
+        # approved story whose changed files overlap the fix commit.
+        fix_changed_set = set(fix_changed)
+        overlap_keys = [
+            s.key
+            for s in stories
+            if s.key not in changes_keys
+            and final_verdicts.get(s.key)
+            and final_verdicts[s.key].verdict == "APPROVED"
+            and (set(s.files_changed) & fix_changed_set)
+        ]
+        # If the fix was purely for a red suite (0 changes_keys) and overlapped nothing,
+        # re-verify all stories whose files overlap or all stories if no file map matched.
+        next_keys = sorted(set(changes_keys) | set(overlap_keys), key=_natural_key)
+        if not next_keys and needs_suite_fix:
+            next_keys = [s.key for s in stories]
+        pending_story_keys = next_keys
+        prior_findings = actionable_findings
+        fix_commit_range = f"{pre_fix_snap.head[:12]}..{post_fix_snap.head[:12]}"
+
+    # Categorize final verdicts.
+    approved = sorted(k for k, v in final_verdicts.items() if v.verdict == "APPROVED")
+    changes_requested = sorted(k for k, v in final_verdicts.items() if v.verdict == "CHANGES_REQUESTED")
+    blocked = sorted(k for k, v in final_verdicts.items() if v.verdict == "BLOCKED")
+    errored = sorted(k for k, v in final_verdicts.items() if v.verdict in ("ERROR", "MISSING"))
+    non_approved = sorted(set(config.story_keys) - set(approved))
+
+    # Open findings belong to stories still not APPROVED (preserving findings
+    # from earlier rounds for stories like BLOCKED that were not re-reviewed).
+    open_findings = [
+        asdict(f)
+        for k in sorted(non_approved, key=_natural_key)
+        for f in findings_by_story.get(k, [])
+    ]
+
+    # Promote approved stories ONLY when no fail-closed halt occurred and any
+    # executed suite check passed.
+    can_promote = (
+        config.promote_approved
+        and bool(approved)
+        and not halt_reason
+        and suite_green is not False
+    )
+    promoted_done: list[str] = []
+    promote_error = ""
+    if can_promote:
+        if config.lock_owner:
+            heartbeat_main_repo_lock(str(repo_path), config.lock_owner)
+        promoted_done, promote_error = promote_approved_stories(
+            repo_path,
+            config.sprint_status_path,
+            approved,
+            epic_key=epic_key,
+        )
+        if promote_error:
+            halt_reason = f"failed to promote approved stories in sprint-status: {promote_error}"
+            print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
+
+    still_pending_review = sorted(set(config.story_keys) - set(promoted_done))
+    all_approved = (
+        not non_approved
+        and not halt_reason
+        and suite_green is not False
+        and (not config.promote_approved or set(promoted_done) == set(config.story_keys))
+    )
+
+    final_head = _git_out(repo_path, "rev-parse", "HEAD")
+    suite_status = (
+        "VERDE" if suite_green is True else ("VERMELHA" if suite_green is False else "delegada ao verify_epic")
+    )
+    summary = {
+        "ran": True,
+        "all_approved": all_approved,
+        "total_stories": len(config.story_keys),
+        "approved": approved,
+        "changes_requested": changes_requested,
+        "blocked": blocked,
+        "errored": errored,
+        "promoted_done": promoted_done,
+        "pending_review": still_pending_review,
+        "fix_commits": fix_commits,
+        "rounds": rounds_log,
+        "verdicts": {k: asdict(v) for k, v in sorted(final_verdicts.items(), key=lambda kv: _natural_key(kv[0]))},
+        "open_findings": open_findings,
+        "suite_green": suite_green,
+        "suite_status": suite_status,
+        "verified_head": verified_head,
+        "final_head": final_head,
+        "halt_reason": halt_reason,
+    }
+
+    report_path = out_dir / "batch-review-report.md"
+    summary_path = out_dir / "batch-review-summary.json"
+    report_path.write_text(render_consolidated_report(summary), encoding="utf-8")
+    _write_json_atomic(summary_path, summary)
+    summary["report_path"] = str(report_path)
+    summary["summary_path"] = str(summary_path)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Standalone CLI
+# ---------------------------------------------------------------------------
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="bmad-epic-waves-batch-review",
+        description="Run deferred cross-model parallel batch review over merged BMAD stories.",
+    )
+    p.add_argument("--repo", required=True, help="Target git repository path")
+    p.add_argument(
+        "--stories",
+        required=True,
+        help="Comma-separated story keys (or 'from-sprint-status' to review all stories currently in status 'review')",
+    )
+    p.add_argument("--sprint-status", default="_bmad-output/implementation-artifacts/sprint-status.yaml")
+    p.add_argument("--impl-dir", default="_bmad-output/implementation-artifacts")
+    p.add_argument("--target", default="main")
+    p.add_argument("--base-head", default="")
+    p.add_argument("--output-dir", default="")
+    p.add_argument("--providers", default="", help="Comma-separated pool harnesses, e.g. 'claude,codex'")
+    p.add_argument("--review-harness", default="agy")
+    p.add_argument("--review-model", default="")
+    p.add_argument("--fallback-harness", default="")
+    p.add_argument("--fallback-model", default="")
+    p.add_argument("--fix-harness", default="agy")
+    p.add_argument("--fix-model", default="")
+    p.add_argument("--max-stories", type=int, default=4)
+    p.add_argument("--max-parallel", type=int, default=4)
+    p.add_argument("--max-rounds", type=int, default=2)
+    p.add_argument("--no-auto-fix", action="store_true")
+    p.add_argument("--no-promote", action="store_true")
+    p.add_argument("--defer-tests", action="store_true")
+    p.add_argument("--test-command", default="")
+    p.add_argument("--lang", default="Português")
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_cli_parser().parse_args(argv)
+    repo = Path(args.repo).resolve()
+
+    if args.stories.strip().lower() == "from-sprint-status":
+        ss = yaml.safe_load((repo / args.sprint_status).read_text(encoding="utf-8")) or {}
+        dev = ss.get("development_status", {}) or {}
+        story_keys = [
+            k
+            for k, v in dev.items()
+            if not re.match(r"^epic-\w+(-retrospective)?$", k)
+            and (v if isinstance(v, str) else (v.get("status") if isinstance(v, dict) else "")).lower() == "review"
+        ]
+    else:
+        story_keys = [k.strip() for k in args.stories.split(",") if k.strip()]
+
+    raw_providers = [p.strip() for p in args.providers.split(",") if p.strip()] or None
+    pools, fallbacks = resolve_review_providers(
+        review_harness=args.review_harness,
+        review_model=args.review_model,
+        batch_review_providers=raw_providers,
+        review_fallback_harness=args.fallback_harness,
+        review_fallback_model=args.fallback_model,
+        max_parallel=args.max_parallel,
+    )
+
+    cfg = BatchReviewConfig(
+        repo_path=str(repo),
+        story_keys=story_keys,
+        sprint_status_path=args.sprint_status,
+        implementation_artifacts_dir=args.impl_dir,
+        target_branch=args.target,
+        run_base_head=args.base_head,
+        output_dir=args.output_dir,
+        providers=pools,
+        fallback_providers=fallbacks,
+        fix_harness=args.fix_harness,
+        fix_model=args.fix_model,
+        max_stories_per_batch=args.max_stories,
+        max_parallel=args.max_parallel,
+        max_rounds=args.max_rounds,
+        auto_fix=not args.no_auto_fix and args.max_rounds >= 2,
+        defer_tests=args.defer_tests,
+        test_command=args.test_command,
+        communication_language=args.lang,
+        promote_approved=not args.no_promote,
+    )
+    summary = execute_batch_review(cfg)
+    print(
+        f"Batch review complete: approved={len(summary['approved'])}/{summary['total_stories']} "
+        f"promoted={len(summary['promoted_done'])} report={summary['report_path']}"
+    )
+    return 0 if summary["all_approved"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -83,6 +83,17 @@ Useful controls:
 - `fix_model_tiers`: optional mapping from an effective route to the provider used by the first promoted fix.
 - `dot_max_parallel`: maximum number of stories concurrently executed within each dependency wave; default is `4`.
 - `max_review_cycles`: automatic review cycles per story; default is 3. `0` turns the automatic review off (dev goes straight to finish); `1` runs a single review plus one final, un-reviewed fix. Use these when you intend to review the stories yourself afterwards.
+- `review_mode`: `"per_story"` (default — classic review inside each story worktree) or `"batch_end"` (waves run without per-story review, forcing `max_review_cycles=0` and `review_handoff="manual"`, and once all waves integrate, runs a parallel read-only cross-model batch review across all integrated stories, optionally fixing + testing + re-verifying findings, then promoting `APPROVED` stories from `review` to `done` before `verify_epic`).
+- `defer_tests`: defaults to `false`. When `true`, skips the full repository `test_command` inside each story worktree (stories run only targeted tests + lint) and runs the full suite once at the end after all waves integrate (inside `batch_review` and/or `verify_epic`). Pairs cleanly with `review_mode: "batch_end"`.
+- `batch_review_max_stories`: max stories per parallel review batch (default `4`; grouped by epic in balanced chunks).
+- `batch_review_max_parallel`: concurrent review batches per provider pool (default `4`).
+- `batch_review_max_rounds`: max rounds in `batch_end` mode (default `2`: Round 1 full review -> consolidated fix + test suite -> Round 2 focused cross-model re-verification over the fix diff and any overlapping approved stories; set `1` for review + report only).
+- `batch_review_auto_fix`: whether `batch_end` automatically runs the consolidated fix-test-commit-reverify loop for `CHANGES_REQUESTED` stories (defaults to `true` when `batch_review_max_rounds >= 2`, `false` when `<= 1`).
+- `batch_review_providers`: optional list of cross-model reviewer pools for parallel round-robin execution with automatic cross-provider fallback, e.g. `["claude", "codex"]` or `[{"harness":"claude","model":"claude-opus-5","workers":4},{"harness":"codex","model":"gpt-5.6-sol","workers":4}]`. When omitted, uses `review_harness` + `review_model`.
+- `review_fallback_harness` / `review_fallback_model`: optional fallback-only reviewer used automatically if the primary `review_harness` fails (429/quota exhaustion, timeout, or incomplete verdict table).
+- `batch_review_fix_harness` / `batch_review_fix_model`: harness and model for the consolidated fix agent (defaults to `dev_harness` / `dev_model`).
+- `batch_review_output_dir`: directory for per-round prompts, batch reports, resumable `progress.json`, and `batch-review-report.md` (defaults to `<receipts_dir>/batch-review`; pass a persistent path if you want cached batch resumes across restarted runs).
+- `batch_review_extra_rules`: optional repo-specific safety/review rules appended to batch reviewer and fix prompts.
 - `review_handoff`: what happens to a story that ends without an `APPROVED` verdict. Defaults to `manual` when `max_review_cycles <= 1` and to `block` otherwise.
   - `block` is the historical fail-closed path: no commit, no merge, the worktree stays intact for you to finish by hand.
   - `manual` commits the story and merges it through the normal queue, but records `final_status=manual_review`: sprint-status gets `review` instead of `done`, the final report lists the pending stories, and the epic neither closes nor triggers the retrospective until you review them and flip the status to `done` yourself.
@@ -106,9 +117,29 @@ Default balanced routing (`dev_harness:"agy"`, `review_harness:"agy"`) preserves
 
 The reviewer defaults to `claude-opus-5-5-high` via `agy` (separate Claude/GPT quota pool and cross-model review). Pass `"review_harness":"claude"` to run the reviewer in Claude Code CLI directly, or `"dev_harness":"claude"` to run development in Claude Code CLI (`sonnet`/`opus`/`fable`). A structural finding or a second `CHANGES_REQUESTED` forces the fix to `frontier` (`gemini-4-neon-xhigh` on `agy`). Non-approved stories skip the finish LLM; approved stories use `agy_finish` (`gemini-4-hydrogen-low`) to execute the existing test/commit/status protocol. Missing classifications, explicit `deps`, malformed risk flags, and `auto_model:false` fail safe to the conservative `dev_model` route (`gemini-4-neon-xhigh` on `agy`).
 
-Common harness presets:
+Common harness presets (see [docs/guides/bmad-epic-waves-batch-review.md](../../docs/guides/bmad-epic-waves-batch-review.md) for the full operational guide):
 
-1. Default — AGY Gemini 4 balanced dev + AGY Claude Opus 5.5 review:
+1. **Recommended default** — AGY Gemini 4 balanced waves without per-story review or per-story full test suite (`review_mode: "batch_end"`, `defer_tests: true`) + final parallel read-only cross-model batch review on AGY (`claude-opus-5-5-high`) with automatic fallback to Claude Code (`claude-opus-5`):
+
+```bash
+TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
+TEA_SHELL_VERBOSE=1 \
+/home/ubuntu/src/the_edge_agent/.venv/bin/tea run -vvv \
+  /home/ubuntu/src/the_edge_agent/examples/workflows/bmad-epic-waves.yaml \
+  --input '{"arg":"epic-30","repo_path":"/home/ubuntu/src/licityeasy","review_mode":"batch_end","defer_tests":true,"dev_harness":"agy","review_harness":"agy","review_fallback_harness":"claude","batch_review_max_stories":4,"batch_review_max_parallel":4,"batch_review_max_rounds":2}'
+```
+
+2. Dual-pool cross-model batch review at the end (Claude Opus 5 + Codex GPT-5.6 Sol in parallel with cross-fallback):
+
+```bash
+TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
+TEA_SHELL_VERBOSE=1 \
+/home/ubuntu/src/the_edge_agent/.venv/bin/tea run -vvv \
+  /home/ubuntu/src/the_edge_agent/examples/workflows/bmad-epic-waves.yaml \
+  --input '{"arg":"epic-30","repo_path":"/home/ubuntu/src/licityeasy","review_mode":"batch_end","defer_tests":true,"dev_harness":"agy","batch_review_providers":["claude","codex"],"batch_review_max_stories":4,"batch_review_max_rounds":2}'
+```
+
+3. Classic per-story review — AGY Gemini 4 balanced dev + AGY Claude Opus 5.5 review inside each worktree:
 
 ```bash
 TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
@@ -118,7 +149,7 @@ TEA_SHELL_VERBOSE=1 \
   --input '{"arg":"epic-30","repo_path":"/home/ubuntu/src/licityeasy"}'
 ```
 
-2. AGY dev + Claude Code CLI review:
+4. AGY dev + Claude Code CLI per-story review:
 
 ```bash
 TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
@@ -128,7 +159,7 @@ TEA_SHELL_VERBOSE=1 \
   --input '{"arg":"epic-30","repo_path":"/home/ubuntu/src/licityeasy","dev_harness":"agy","review_harness":"claude"}'
 ```
 
-3. Everything in Claude Code CLI:
+5. Everything in Claude Code CLI (per-story review):
 
 ```bash
 TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
@@ -138,7 +169,7 @@ TEA_SHELL_VERBOSE=1 \
   --input '{"arg":"epic-30","repo_path":"/home/ubuntu/src/licityeasy","dev_harness":"claude","review_harness":"claude"}'
 ```
 
-4. Force single-model conservative AGY behavior (`gemini-4-neon-xhigh`):
+6. Force single-model conservative AGY behavior (`gemini-4-neon-xhigh`):
 
 ```bash
 TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea \
@@ -146,6 +177,19 @@ TEA_SHELL_VERBOSE=1 \
 /home/ubuntu/src/the_edge_agent/.venv/bin/tea run -vvv \
   /home/ubuntu/src/the_edge_agent/examples/workflows/bmad-epic-waves.yaml \
   --input '{"arg":"all","repo_path":"/home/ubuntu/src/licityeasy","auto_model":false,"dev_harness":"agy","dev_model":"gemini-4-neon-xhigh","review_harness":"agy","review_model":"claude-opus-5-5-high","dot_max_parallel":4}'
+```
+
+Standalone batch review CLI (to run or resume the exact same batch reviewer over already-merged stories currently in `review` in `sprint-status.yaml`):
+
+```bash
+/home/ubuntu/src/the_edge_agent/.venv/bin/python -m the_edge_agent.bmad_epic_waves_batch_review \
+  --repo /home/ubuntu/src/licityeasy \
+  --stories from-sprint-status \
+  --review-harness agy --review-model claude-opus-5-5-high \
+  --fallback-harness claude --fallback-model claude-opus-5 \
+  --fix-harness agy \
+  --max-stories 4 --max-parallel 4 --max-rounds 2 \
+  --defer-tests --test-command "make test"
 ```
 
 Inspect the dry-plan model lines before execution: they include base tier, risk flags, effective

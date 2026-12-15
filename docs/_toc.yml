@@ -64,6 +64,8 @@ parts:
         title: CLI Reference
       - file: guides/human-in-the-loop
         title: Human-in-the-Loop
+      - file: guides/bmad-epic-waves-batch-review
+        title: BMAD Epic Waves (Batch Review)
       - file: python/prolog-guide
         title: Prolog Guide (Python)
       - file: rust/prolog-guide

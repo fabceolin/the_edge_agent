@@ -40,6 +40,9 @@ description: |
     skills_dir, implementation_artifacts_dir, sprint_status_path,
     communication_language, document_output_language, user_name,
     test_command, target_branch, dev_model, review_model,
+    defer_tests (bool, default false): quando true, pula a suíte completa (`test_command`)
+      no worktree de cada story (o dev roda apenas testes direcionados + linter) e deixa a
+      suíte completa para o gate final do épico / batch_review,
     create_if_missing (bool), max_review_cycles (int), in_worktree (bool),
     review_handoff (str, "block"|"manual"; default derivado de max_review_cycles),
     base_sha (str, optional): frozen Git commit ID; worktrees require it unless a prepare receipt provides the base,
@@ -67,6 +70,7 @@ state_schema:
   document_output_language: str
   user_name: str
   test_command: str
+  defer_tests: bool
   target_branch: str
   dev_model: str
   dev_harness: str
@@ -564,9 +568,10 @@ nodes:
             {% endif %}Implemente esta story do zero ao fim seguindo EXATAMENTE `{{ state.skills_dir }}/bmad-dev-story/SKILL.md` (leia o arquivo inteiro, inclusive o <workflow> com passos 1 a 10). Adapte para rodar sem humano:
             - Ignore `python3 _bmad/scripts/resolve_customization.py` se falhar; use defaults de `_bmad/bmm/config.yaml`.
             - Nunca pare por "milestone"/"sessão" — só pare com todos os ACs/tasks completos (Status -> "review") ou num HALT genuíno (dependência real ausente, decisão arquitetural não coberta). Se acontecer, comece o resumo com "HALT:".
-            - Red-green-refactor de verdade: teste que falha primeiro, implementação mínima, depois suíte completa (não pule regressão).
-            - **BASELINE:** ANTES de qualquer alteração rode `{{ state.test_command }}` e registre o número exato (ex.: "873 passed, 10 skipped"). Ao final rode de novo e confirme baseline + novos = total. Reporte AMBOS os números.
-            - Rode o **linter/type-checker QUE ESTE REPO CONFIGURA** nos arquivos novos/alterados (ruff/mypy, eslint/tsc, clippy, golangci-lint — descubra qual no CI e no manifesto). Se o repo não configura nenhum, diga; se configura e a ferramenta não está instalada, diga também. Nunca afirme "limpo" sem rodar de fato.
+            - Red-green-refactor de verdade: teste que falha primeiro, implementação mínima, depois validação dos testes.
+            {% if state.defer_tests or not state.test_command %}- **TESTES ADIADOS (`defer_tests=true`):** a suíte completa do repositório será executada ao final do épico, depois de todas as stories integrarem. NÃO rode a suíte inteira neste worktree; rode apenas os testes direcionados dos arquivos novos/alterados desta story (red-green-refactor) e reporte o comando e resultado exato.
+            {% else %}- **BASELINE:** ANTES de qualquer alteração rode `{{ state.test_command }}` e registre o número exato (ex.: "873 passed, 10 skipped"). Ao final rode de novo e confirme baseline + novos = total. Reporte AMBOS os números.
+            {% endif %}- Rode o **linter/type-checker QUE ESTE REPO CONFIGURA** nos arquivos novos/alterados (ruff/mypy, eslint/tsc, clippy, golangci-lint — descubra qual no CI e no manifesto). Se o repo não configura nenhum, diga; se configura e a ferramenta não está instalada, diga também. Nunca afirme "limpo" sem rodar de fato.
             - Nunca implemente fallback silencioso que mascare falha (viola princípio de confiabilidade documentado).
             {% if state.in_worktree %}- **Se um passo lento de verificação ainda está rodando e você percebe que está perto de esgotar tempo/turnos** (ex.: um alvo de teste que leva vários minutos contra um serviço vivo), proteja a implementação: commite AGORA o que você tem no branch deste worktree, em vez de arriscar um corte duro levar sua única cópia de trabalho correto. **Isso SOBRESCREVE a instrução "Status -> review" abaixo** — só nessa situação, deixe o Status como está (NÃO marque "review"), escreva no Dev Agent Record que a verificação ficou incompleta e por quê, e imprima `VERIFICATION_INCOMPLETE: true` no final. Não invente um número final de testes que você não mediu: reporte o baseline duas vezes e diga explicitamente que não obteve total final real. Uma story parcial, commitada e honestamente rotulada é recuperável; uma não commitada, não.
             {% endif %}- Atualize a File List e o Dev Agent Record da story. Status -> "review"{% if state.in_worktree %} — EXCETO se o item de orçamento de tempo acima se aplicou, caso em que o Status fica como estava{% endif %}.
@@ -845,7 +850,7 @@ nodes:
             ⚠️ **O dev reportou VERIFICATION_INCOMPLETE=true** nesta story. Se o ciclo de review/fix NÃO terminou a verificação que faltava (suíte completa e lint medidos de verdade), NÃO marque a story como "done" no passo 6: deixe o Status como está e diga isso nas notas. Marcar done por cima de uma verificação que ninguém fez é exatamente o sinal honesto que este campo existe para preservar.
             {% endif %}
             Seu papel é FINALIZAR (commit + status), não revisar de novo. Mas não aceite o veredito no escuro — verifique antes de commitar:
-            1. **Reconfira a árvore.** Rode `{{ state.test_command }}` e confirme verde. Rode `git status --porcelain` e confira a File List da story contra os arquivos modificados. Se a suíte falhar, ou aparecerem arquivos que NÃO pertencem a esta story (trabalho de outra sessão no mesmo repo), PARE: devolva committed=false e descreva o que encontrou, sem commitar.
+            1. **Reconfira a árvore.** {% if state.defer_tests or not state.test_command %}A suíte completa do repositório está adiada para o fim do épico (`defer_tests=true`): confirme apenas os testes direcionados dos arquivos desta story (não rode a suíte completa). {% else %}Rode `{{ state.test_command }}` e confirme verde. {% endif %}Rode `git status --porcelain` e confira a File List da story contra os arquivos modificados. Se os testes falharem, ou aparecerem arquivos que NÃO pertencem a esta story (trabalho de outra sessão no mesmo repo), PARE: devolva committed=false e descreva o que encontrou, sem commitar.
             {% if state.review_handoff == 'manual' and state.review_status != 'APPROVED' %}2. **Handoff manual de review.** Esta story roda com `review_handoff=manual` e o veredito acima NÃO é APPROVED — isso é ESPERADO, não é falha: {% if state.review_status == 'SKIPPED' %}nenhum review automático rodou{% else %}os ciclos automáticos acabaram antes de fechar tudo{% endif %} e quem fecha o review é o humano, depois. Commite mesmo assim (a checagem 1 continua valendo: suíte verde e File List coerente), e registre no Dev Agent Record, sob um cabeçalho `## Pendente de review humano`, o que ficou em aberto (action items não resolvidos, verificações não feitas). NÃO invente aprovação.{% else %}2. **Confira a coerência do veredito.** Se o verdict acima não for APPROVED, PARE e devolva committed=false — finalizar uma story reprovada não é sua decisão.{% endif %}
             3. Commite APENAS os arquivos individuais da File List (código, testes, docs, story file{% if not state.in_worktree %}, sprint-status.yaml{% endif %}) — jamais `git add -A`/`.`. {% if not state.in_worktree %}ATENÇÃO, este repo tem sessões concorrentes: `git add` nominal seguido de `git commit` leva o ÍNDICE INTEIRO. Rode `git diff --cached --name-only` ANTES de commitar; se aparecer arquivo que não é seu, use `git commit --only <arquivo1> <arquivo2>`. Confira com `git show --stat HEAD` depois.{% endif %}
             4. Mensagem: rode `git log --oneline -5` e `git log -1 --format=%b` para reproduzir o padrão REAL deste repo (inclusive a linha Co-Authored-By exata). Assunto: `feat(story-{{ state.story_key }}): Story {{ state.epic_num }}.{{ state.story_key.split('-')[1] if '-' in state.story_key else '' }}: <título curto>`. Use heredoc.

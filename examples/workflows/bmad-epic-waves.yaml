@@ -39,6 +39,45 @@ description: |
     max_review_cycles (int, default 3): ciclos de review AUTOMÁTICO por story.
       `0` desliga o review (dev -> finish); `1` roda um review e, se reprovar, um único
       fix final que não é re-revisado. Ver `review_handoff`.
+    review_mode (str, "per_story"|"batch_end"; default "per_story"):
+      `per_story` = comportamento clássico: cada story passa pelos ciclos de review no
+      próprio worktree antes de integrar.
+      `batch_end` = todas as stories rodam nas ondas SEM review por story (força
+      `max_review_cycles=0`, `review_handoff="manual"`, integrando com status `review`)
+      e, ao final de todas as ondas, executa um batch code review paralelo, read-only e
+      cross-model (com fallback opcional de provider, loop opcional de fix+teste+re-review
+      e promoção automática das `APPROVED` para `done` antes do `verify_epic`).
+    defer_tests (bool, default false): quando true, cada story pula a suíte completa
+      (`test_command`) dentro do próprio worktree (roda apenas testes direcionados + lint)
+      e a suíte completa roda uma vez após todas as ondas integrarem (no `batch_review`
+      e/ou `verify_epic`). Ideal em conjunto com `review_mode: "batch_end"`.
+    batch_review_max_stories (int, default 4): máximo de stories por lote no review final
+      (agrupadas por épico em lotes balanceados).
+    batch_review_max_parallel (int, default 4): lotes revisados em paralelo por pool.
+    batch_review_max_rounds (int, default 2): rodadas máximas no batch review (1 = só
+      revisão e relatório; >=2 = revisão -> fix consolidado + suíte -> re-verificação
+      cross-model sobre o diff do fix e arquivos sobrepostos).
+    batch_review_auto_fix (bool, opcional; default true quando batch_review_max_rounds>=2,
+      false quando <=1): se true, roda um agente de fix consolidado para todos os achados
+      verificados das stories `CHANGES_REQUESTED`, valida a suíte, commita e dispara a
+      próxima rodada de verificação.
+    batch_review_providers (list, opcional): lista de pools paralelos de review cross-model
+      com balanceamento round-robin e fallback automático entre si. Aceita strings
+      (`["claude", "codex"]`) ou dicts (`[{"harness":"claude","model":"claude-opus-5","workers":4}, ...]`).
+      Quando omitido, usa `review_harness` + `review_model` (mais `review_fallback_harness`
+      se configurado).
+    review_fallback_harness (str, opcional: "agy"|"claude"|"codex"): provider de fallback
+      usado automaticamente se o reviewer primário falhar (429/quota/timeout/saída inválida).
+    review_fallback_model (str, opcional): modelo do fallback reviewer.
+    batch_review_fix_harness (str, opcional; default dev_harness): harness do agente de fix
+      consolidado no batch review.
+    batch_review_fix_model (str, opcional; default dev_model): modelo do agente de fix.
+    batch_review_output_dir (str, opcional; default <receipts_dir>/batch-review): diretório
+      para prompts, relatórios por lote, progress.json retomável e relatório consolidado.
+    batch_review_timeout (int, default 1800): timeout (s) por lote de review.
+    batch_review_fix_timeout (int, default 3600): timeout (s) do agente de fix consolidado.
+    batch_review_extra_rules (str, opcional): regras extras de segurança/revisão do repo
+      injetadas nos prompts de review e fix em lote.
     review_handoff (str, "block"|"manual"; default: manual quando max_review_cycles<=1,
       block acima disso): o que fazer com a story que termina sem APPROVED.
       `block` = comportamento histórico, fail-closed — não commita, não mergeia, a
@@ -118,6 +157,25 @@ state_schema:
   epic_num: str
   epic_key: str
   max_review_cycles: int
+  review_mode: str            # per_story (default) | batch_end
+  defer_tests: bool           # default false: adia suíte completa para o fim do épico
+  batch_review_max_stories: int
+  batch_review_max_parallel: int
+  batch_review_max_rounds: int
+  batch_review_auto_fix: bool
+  batch_review_providers: list
+  review_fallback_harness: str
+  review_fallback_model: str
+  batch_review_fix_harness: str
+  batch_review_fix_model: str
+  batch_review_output_dir: str
+  batch_review_timeout: int
+  batch_review_fix_timeout: int
+  batch_review_extra_rules: str
+  batch_review_result: dict
+  batch_review_report_path: str
+  batch_review_verified_head: str
+  batch_review_suite_green: bool
   review_handoff: str
   dev_model: str
   dev_harness: str
@@ -1319,27 +1377,89 @@ nodes:
           print("DRY_RUN: worktrees NÃO criadas (DOT aponta pro repo principal).")
       # common: payload do subgraph. repo_path = path da worktree (git opera ali);
       # skills_dir = repo principal (a worktree nao tem .claude/skills). Em dry_run, repo principal.
+      # Política de review: per_story (clássico) vs batch_end (ondas rápidas sem review
+      # por story + batch code review cross-model no final de todas as ondas).
+      review_mode = str(state.get("review_mode") or "per_story").strip().lower()
+      if review_mode not in {"per_story", "batch_end"}:
+          raise ValueError(f"review_mode inválido: {review_mode!r}; use 'per_story' ou 'batch_end'")
+      defer_tests = bool(state.get("defer_tests", False))
       review_harness = str(state.get("review_harness") or "agy").strip().lower()
       if review_harness not in {"agy", "claude", "codex"}:
           raise ValueError(f"review_harness inválido: {review_harness!r}; use 'agy', 'claude' ou 'codex'")
       review_provider = state.get("review_provider") or f"{review_harness}_review"
       review_model = state.get("review_model") or DEFAULT_REVIEW_MODELS[review_harness]
-      # Ciclos de review + política de handoff. A normalização real (incluindo o default
-      # derivado) mora no story-cycle, que é quem roda o ciclo; aqui só validamos cedo,
-      # para não descobrir um valor inválido depois de N worktrees criadas, e para o
-      # relatório do épico saber com que política a rodada foi executada.
-      try:
-          review_cycles = max(0, int(state.get("max_review_cycles", 3)))
-      except (TypeError, ValueError):
-          raise ValueError(f"max_review_cycles inválido: {state.get('max_review_cycles')!r} (esperado inteiro >= 0)")
-      review_handoff = str(state.get("review_handoff") or "").strip().lower()
-      if review_handoff and review_handoff not in {"block", "manual"}:
-          raise ValueError(f"review_handoff inválido: {review_handoff!r}; use 'block' ou 'manual'")
-      if not review_handoff:
-          review_handoff = "manual" if review_cycles <= 1 else "block"
-      if review_handoff == "manual":
-          print(f"Review: {review_cycles} ciclo(s) automáticos, handoff=manual — story sem APPROVED integra "
-                f"mesmo assim e sai marcada 'review' no sprint-status (o épico NÃO fecha até você revisar).")
+
+      # Validação antecipada da configuração do batch_end (antes de criar worktrees/despachar).
+      batch_review_max_stories = int(state.get("batch_review_max_stories", 4))
+      batch_review_max_parallel = int(state.get("batch_review_max_parallel", 4))
+      batch_review_max_rounds = int(state.get("batch_review_max_rounds", 2))
+      raw_br_autofix = state.get("batch_review_auto_fix")
+      batch_review_auto_fix = (
+          (batch_review_max_rounds >= 2) if raw_br_autofix is None else bool(raw_br_autofix)
+      )
+      batch_review_output_dir = str(state.get("batch_review_output_dir") or "").strip()
+      if batch_review_output_dir and not os.path.isabs(batch_review_output_dir):
+          batch_review_output_dir = os.path.realpath(os.path.join(repo_abs, batch_review_output_dir))
+      elif not batch_review_output_dir:
+          batch_review_output_dir = os.path.join(receipts_dir, "batch-review")
+
+      br_pools, br_fallbacks = [], []
+      if review_mode == "batch_end":
+          if batch_review_max_stories < 1:
+              raise ValueError(f"batch_review_max_stories inválido: {batch_review_max_stories!r} (esperado >= 1)")
+          if batch_review_max_parallel < 1:
+              raise ValueError(f"batch_review_max_parallel inválido: {batch_review_max_parallel!r} (esperado >= 1)")
+          if batch_review_max_rounds < 1:
+              raise ValueError(f"batch_review_max_rounds inválido: {batch_review_max_rounds!r} (esperado >= 1)")
+          from the_edge_agent.bmad_epic_waves_batch_review import (
+              resolve_review_providers as _resolve_br_providers,
+              StoryReviewInput as _StoryReviewInput,
+              compute_short_ids as _compute_short_ids,
+              plan_review_batches as _plan_review_batches,
+          )
+          br_pools, br_fallbacks = _resolve_br_providers(
+              review_harness=review_harness,
+              review_model=review_model,
+              batch_review_providers=state.get("batch_review_providers"),
+              review_fallback_harness=state.get("review_fallback_harness") or "",
+              review_fallback_model=state.get("review_fallback_model") or "",
+              max_parallel=batch_review_max_parallel,
+              timeout=int(state.get("batch_review_timeout", 1800)),
+          )
+          _fix_h = str(state.get("batch_review_fix_harness") or dev_harness).strip().lower()
+          if _fix_h not in {"agy", "claude", "codex"}:
+              raise ValueError(f"batch_review_fix_harness inválido: {_fix_h!r}; use 'agy', 'claude' ou 'codex'")
+          # No modo batch_end, as ondas rodam sem review por story e integram como `review`
+          # para que o nó batch_review revise tudo junto ao final.
+          review_cycles = 0
+          review_handoff = "manual"
+          print(
+              f"Review mode: batch_end — ondas sem review por story (max_review_cycles=0, handoff=manual); "
+              f"batch review final com pools={[p.label() for p in br_pools]}"
+              + (f", fallback={[p.label() for p in br_fallbacks]}" if br_fallbacks else "")
+              + f", max_stories={batch_review_max_stories}, max_parallel={batch_review_max_parallel}, "
+              f"max_rounds={batch_review_max_rounds}, auto_fix={batch_review_auto_fix}, defer_tests={defer_tests}."
+          )
+      else:
+          # Ciclos de review + política de handoff. A normalização real (incluindo o default
+          # derivado) mora no story-cycle, que é quem roda o ciclo; aqui só validamos cedo,
+          # para não descobrir um valor inválido depois de N worktrees criadas, e para o
+          # relatório do épico saber com que política a rodada foi executada.
+          try:
+              review_cycles = max(0, int(state.get("max_review_cycles", 3)))
+          except (TypeError, ValueError):
+              raise ValueError(f"max_review_cycles inválido: {state.get('max_review_cycles')!r} (esperado inteiro >= 0)")
+          review_handoff = str(state.get("review_handoff") or "").strip().lower()
+          if review_handoff and review_handoff not in {"block", "manual"}:
+              raise ValueError(f"review_handoff inválido: {review_handoff!r}; use 'block' ou 'manual'")
+          if not review_handoff:
+              review_handoff = "manual" if review_cycles <= 1 else "block"
+          if review_handoff == "manual":
+              print(f"Review: {review_cycles} ciclo(s) automáticos, handoff=manual — story sem APPROVED integra "
+                    f"mesmo assim e sai marcada 'review' no sprint-status (o épico NÃO fecha até você revisar).")
+      if defer_tests:
+          print("Testes: defer_tests=true — cada story roda apenas testes direcionados no worktree; "
+                f"a suíte completa ({state.get('test_command') or '(nenhuma)'}) roda no final.")
 
       common = {
           "skills_dir": skills_dir,
@@ -1352,7 +1472,8 @@ nodes:
           "dev_harness": dev_harness,
           "review_model": review_model,
           "review_harness": review_harness,
-          "test_command": state.get("test_command", ""),
+          "test_command": "" if defer_tests else state.get("test_command", ""),
+          "defer_tests": defer_tests,
           "target_branch": target_branch,
           "create_if_missing": False,  # PREP já criou tudo
           "max_review_cycles": review_cycles,
@@ -1369,6 +1490,9 @@ nodes:
           return os.path.join(impl_dir, f"{k}.md")
       # IDs seguros no DOT (keys têm hífen): s<idx>; label = key (mostra no tmux/output)
       id_of = {k: f"s{i}" for i, k in enumerate(keys)}
+      dot_dir = os.path.join(tempfile.gettempdir(), "tea-epic-waves")
+      payload_dir = os.path.join(dot_dir, f"payloads-{epic_key}")
+      os.makedirs(payload_dir, exist_ok=True)
       dot_payloads = {}
       lines = ['digraph epic_waves {', '  rankdir=TB;', '  node [shape=box];',
                '  Start [label="Start", shape=ellipse];', '  End [label="End", shape=ellipse];']
@@ -1402,15 +1526,19 @@ nodes:
           if not dry and not in_flight:
               payload["base_sha"] = wtmap[k]["base_sha"]
           dot_payloads[k] = payload
-          j = json.dumps(payload)
-          # command: cd worktree && tea run subgraph --input '<json>' (ou repo principal em dry_run)
+          payload_file = os.path.join(payload_dir, f"{id_of[k]}.json")
+          with open(payload_file, "w", encoding="utf-8") as _pf:
+              json.dump(payload, _pf, ensure_ascii=False)
+          # command: cd worktree && tea run subgraph --input @<file.json> (ou repo principal em dry_run)
+          # Usar @file.json evita qualquer quebra de escape em DOT/bash quando o título ou o
+          # key contêm aspas duplas, apóstrofos ou caracteres UTF-8 (ex.: "Não Rodou").
           #
           # --fail-on-state: sem isto o `tea run` sai 0 mesmo quando a story termina
           # `incomplete` (review reprovado / ciclos esgotados), o DOT reporta "Completed",
           # e o merge_worktrees — que só exige presença em `succeeded` — integrava no
           # branch alvo uma story que o revisor tinha rejeitado. O JS nunca mergeia sem
           # verdict=approve; este flag é o equivalente nativo dessa invariante.
-          story_cmd = (f"{cd_prefix}{tea_bin} run {subgraph_path} --input '{j}'"
+          story_cmd = (f"{cd_prefix}{tea_bin} run {subgraph_path} --input @{payload_file}"
                  f" --fail-on-state 'final_status=incomplete'"
                  f" --fail-on-state 'final_status=missing_story_file'")
           if in_flight:
@@ -1461,7 +1589,13 @@ nodes:
       run_base_head = subprocess.run(["git","rev-parse","HEAD"], cwd=repo_abs, capture_output=True, text=True).stdout.strip()
 
       common_out = {
+          "review_mode": review_mode, "defer_tests": defer_tests,
           "review_cycles": review_cycles, "review_handoff": review_handoff,
+          "batch_review_max_stories": batch_review_max_stories,
+          "batch_review_max_parallel": batch_review_max_parallel,
+          "batch_review_max_rounds": batch_review_max_rounds,
+          "batch_review_auto_fix": batch_review_auto_fix,
+          "batch_review_output_dir": batch_review_output_dir,
           "graph_edges": edges, "graph_analysis": analysis,
           "external_blockers": external_blockers, "blocked_stories": sorted(blocked_all),
           "story_tiers": story_tiers, "story_risk_flags": story_risk_flags,
@@ -1475,6 +1609,26 @@ nodes:
       }
       if state.get("dry_run"):
           print("DRY_RUN — não executando. Plano de ondas acima; DOT em " + dot_path)
+          if review_mode == "batch_end" and keys:
+              _sids = _compute_short_ids(keys)
+              _preview_inputs = [
+                  _StoryReviewInput(
+                      key=k,
+                      short_id=_sids[k],
+                      epic_num=cmap[k].get("epic_num", epic_num) or (k.split("-", 1)[0] if "-" in k else "misc"),
+                      story_file=_story_rel(k),
+                  )
+                  for k in keys
+              ]
+              _preview_batches = _plan_review_batches(
+                  _preview_inputs,
+                  max_stories=batch_review_max_stories,
+                  num_providers=len(br_pools) or 1,
+              )
+              print(f"Plano projetado de batch review final ({len(_preview_batches)} lote(s)):")
+              for _b in _preview_batches:
+                  _prov_lbl = br_pools[_b.primary_provider_idx % len(br_pools)].label() if br_pools else f"{review_harness}:{review_model}"
+                  print(f"  {_b.batch_id} [{_prov_lbl}]: {', '.join(s.key for s in _b.stories)}")
           if auto_model:
               print("Plano de modelo por story:")
               for k in keys:
@@ -1675,8 +1829,13 @@ nodes:
           payload["dev_provider"] = providers.get(p["to_tier"], _fb)
           payload["fix_provider"] = fix_providers.get(p["to_tier"], f"{_fb}_frontier")
           payload["story_route"] = p["to_tier"]
+          _esc_dir = os.path.join(tempfile.gettempdir(), "tea-epic-waves", f"payloads-{state.get('epic_key','epic')}-escalate")
+          os.makedirs(_esc_dir, exist_ok=True)
+          _esc_file = os.path.join(_esc_dir, f"e{i}.json")
+          with open(_esc_file, "w", encoding="utf-8") as _ef:
+              json.dump(payload, _ef, ensure_ascii=False)
           cmd = (f"cd {wt['path']} && {state.get('tea_bin')} run {state.get('subgraph_path')}"
-                 f" --input '{json.dumps(payload)}'"
+                 f" --input @{_esc_file}"
                  f" --fail-on-state 'final_status=incomplete'"
                  f" --fail-on-state 'final_status=missing_story_file'")
           cmd_dot = cmd.replace('\\', '\\\\').replace('"', '\\"')
@@ -2131,6 +2290,98 @@ nodes:
                   "merged_ok": accepted, "merge_conflicts": merge_conflicts}
 
       return _mark()
+    goto:
+      - if: "state.get('review_mode') == 'batch_end' and state.get('marked_review')"
+        to: batch_review
+      - to: verify_epic
+
+  # ============================================================================
+  # BATCH REVIEW (review_mode=batch_end) — revisão adversarial paralela, read-only
+  # e cross-model no fim de todas as ondas, com fallback de provider, loop opcional
+  # de correção + suíte + re-verificação, e promoção automática de APPROVED -> done.
+  # ============================================================================
+  - name: batch_review
+    description: Executa batch code review cross-model ao final das ondas e promove stories APPROVED para done
+    run: |
+      import os
+      from the_edge_agent.bmad_epic_waves_batch_review import (
+          BatchReviewConfig,
+          execute_batch_review,
+          resolve_review_providers,
+      )
+
+      repo = os.path.realpath(state.get("repo_path", "."))
+      pending_keys = list(state.get("marked_review") or [])
+      if state.get("review_mode") != "batch_end" or not pending_keys:
+          print("batch_review: nada pendente para revisão em lote — pulando.")
+          return {"batch_review_result": {"ran": False}, "batch_review_report_path": ""}
+
+      dev_harness = str(state.get("dev_harness") or "agy").strip().lower()
+      review_harness = str(state.get("review_harness") or "agy").strip().lower()
+      max_parallel = int(state.get("batch_review_max_parallel", 4))
+      max_rounds = int(state.get("batch_review_max_rounds", 2))
+      raw_autofix = state.get("batch_review_auto_fix")
+      auto_fix = (max_rounds >= 2) if raw_autofix is None else bool(raw_autofix)
+      timeout_s = int(state.get("batch_review_timeout", 1800))
+
+      pools, fallbacks = resolve_review_providers(
+          review_harness=review_harness,
+          review_model=state.get("review_model") or "",
+          batch_review_providers=state.get("batch_review_providers"),
+          review_fallback_harness=state.get("review_fallback_harness") or "",
+          review_fallback_model=state.get("review_fallback_model") or "",
+          max_parallel=max_parallel,
+          timeout=timeout_s,
+      )
+      out_dir = str(state.get("batch_review_output_dir") or "").strip()
+      if not out_dir and state.get("receipts_dir"):
+          out_dir = os.path.join(state["receipts_dir"], "batch-review")
+
+      cfg = BatchReviewConfig(
+          repo_path=repo,
+          story_keys=pending_keys,
+          sprint_status_path=state.get("sprint_status_path", "_bmad-output/implementation-artifacts/sprint-status.yaml"),
+          implementation_artifacts_dir=state.get("implementation_artifacts_dir", "_bmad-output/implementation-artifacts"),
+          target_branch=state.get("target_branch", "main"),
+          run_base_head=state.get("run_base_head") or "",
+          merged_tips=dict(state.get("merged_tips") or {}),
+          output_dir=out_dir,
+          providers=pools,
+          fallback_providers=fallbacks,
+          fix_harness=str(state.get("batch_review_fix_harness") or dev_harness).strip().lower(),
+          fix_model=str(state.get("batch_review_fix_model") or state.get("dev_model") or "").strip(),
+          fix_timeout=int(state.get("batch_review_fix_timeout", 3600)),
+          max_stories_per_batch=int(state.get("batch_review_max_stories", 4)),
+          max_parallel=max_parallel,
+          max_rounds=max_rounds,
+          auto_fix=auto_fix,
+          defer_tests=bool(state.get("defer_tests", False)),
+          test_command=state.get("test_command", ""),
+          communication_language=state.get("communication_language", "Português"),
+          extra_rules=str(state.get("batch_review_extra_rules") or ""),
+          promote_approved=True,
+          lock_owner=state.get("lock_owner") or "",
+      )
+
+      res = execute_batch_review(cfg, epic_key=state.get("epic_key", "epic"))
+      marked_done = sorted(set(state.get("marked_done") or []) | set(res.get("promoted_done") or []))
+      still_review = list(res.get("pending_review") or [])
+      print(
+          f"batch_review: {len(res.get('approved', []))}/{res.get('total_stories', 0)} APPROVED, "
+          f"{len(res.get('changes_requested', []))} CHANGES_REQUESTED, "
+          f"{len(res.get('blocked', []))} BLOCKED, {len(res.get('errored', []))} ERROR/MISSING, "
+          f"promoted_done={len(res.get('promoted_done', []))}, report={res.get('report_path', '')}"
+      )
+      out_state = {
+          "batch_review_result": res,
+          "batch_review_report_path": res.get("report_path") or "",
+          "marked_done": marked_done,
+          "marked_review": still_review,
+          "batch_review_verified_head": res.get("verified_head") or "",
+      }
+      if res.get("suite_green") is not None:
+          out_state["batch_review_suite_green"] = bool(res["suite_green"])
+      return out_state
 
   # ============================================================================
   # VERIFY — determinístico + suite coverage
@@ -2161,20 +2412,38 @@ nodes:
       suite_green = False
       tc = state.get("test_command", "")
       if tc:
-          # HEAD estável durante a suíte: um merge de story irmã (ou de invocação irmã)
-          # no meio da execução tornaria este verde a medição de outra árvore.
-          before_suite = subprocess.run(["git","rev-parse","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
-          try:
-              r = subprocess.run(tc, shell=True, cwd=repo, capture_output=True, text=True, timeout=1800)
-              suite_green = r.returncode == 0
-              if not suite_green:
-                  print(f"Suíte NÃO verde:\n{r.stdout[-800:]}\n{r.stderr[-800:]}")
-          except Exception as e:
-              print(f"Suíte não roda: {e}")
-          after_suite = subprocess.run(["git","rev-parse","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
-          if suite_green and before_suite != after_suite:
-              print(f"Suíte verde descartada: HEAD mudou durante a execução ({before_suite[:8]} -> {after_suite[:8]}).")
-              suite_green = False
+          # Se batch_review já provou a suíte verde e apenas sprint-status.yaml mudou desde
+          # aquele HEAD (promoção de status), reutiliza o verde sem rerodar a suíte inteira.
+          _br_head = state.get("batch_review_verified_head") or ""
+          _br_green = state.get("batch_review_suite_green") is True
+          _ss_rel_norm = state.get("sprint_status_path", "_bmad-output/implementation-artifacts/sprint-status.yaml").strip("/")
+          _reused_br_suite = False
+          if _br_green and _br_head:
+              _diff_since = subprocess.run(
+                  ["git", "diff", "--name-only", f"{_br_head}..HEAD"],
+                  cwd=repo, capture_output=True, text=True,
+              )
+              if _diff_since.returncode == 0:
+                  _changed_since = [f.strip().strip("/") for f in _diff_since.stdout.splitlines() if f.strip()]
+                  if all(f == _ss_rel_norm for f in _changed_since):
+                      suite_green = True
+                      _reused_br_suite = True
+                      print(f"verify_epic: suíte já provada VERDE pelo batch_review em {_br_head[:8]} (sem mudanças de código depois).")
+          if not _reused_br_suite:
+              # HEAD estável durante a suíte: um merge de story irmã (ou de invocação irmã)
+              # no meio da execução tornaria este verde a medição de outra árvore.
+              before_suite = subprocess.run(["git","rev-parse","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+              try:
+                  r = subprocess.run(tc, shell=True, cwd=repo, capture_output=True, text=True, timeout=1800)
+                  suite_green = r.returncode == 0
+                  if not suite_green:
+                      print(f"Suíte NÃO verde:\n{r.stdout[-800:]}\n{r.stderr[-800:]}")
+              except Exception as e:
+                  print(f"Suíte não roda: {e}")
+              after_suite = subprocess.run(["git","rev-parse","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+              if suite_green and before_suite != after_suite:
+                  print(f"Suíte verde descartada: HEAD mudou durante a execução ({before_suite[:8]} -> {after_suite[:8]}).")
+                  suite_green = False
 
       # A SUÍTE COBRE ESTE ÉPICO? `suite_green` sozinho é instrumento cego: num épico real
       # a suíte declarada não coletava o diretório onde o épico inteiro morava, e o booleano
@@ -2268,6 +2537,7 @@ nodes:
             {% if state.blocked_stories %}- Stories NÃO despachadas por dependência cross-épico: {{ state.blocked_stories }}
             {% endif %}{% if state.escalations %}- Stories repromovidas de tier após falha: {{ state.escalations }}
             {% endif %}{% if state.migration_fix and state.migration_fix.get('multiple_heads') %}- DAG de migrations: múltiplas folhas detectadas e {{ 'resolvidas automaticamente' if state.migration_fix.get('resolved') else 'NÃO resolvidas (revisão humana)' }}.
+            {% endif %}{% if state.batch_review_result and state.batch_review_result.get('ran') %}- Batch code review final (`review_mode=batch_end`): {{ state.batch_review_result.get('approved', []) | length }}/{{ state.batch_review_result.get('total_stories', 0) }} APPROVED em {{ state.batch_review_result.get('rounds', []) | length }} rodada(s), commits de fix={{ state.batch_review_result.get('fix_commits', []) }}, relatório={{ state.batch_review_report_path }}.
             {% endif %}{% if not state.suite_covers_the_epic %}- ⚠️ A suíte declarada NÃO exercita o código deste épico. Isso é material de retro por si só: nomeie a dívida de cobertura explicitamente, não deixe implícita num rodapé.
             {% endif %}
 
@@ -2321,13 +2591,33 @@ nodes:
       ╚════════════════════════════════════════════════════════════╝
       """)
       print(f"Stories não integradas: {incomplete}")
+      br = state.get("batch_review_result") or {}
+      if br.get("ran"):
+          print(
+              f"Batch review final (review_mode=batch_end): "
+              f"{len(br.get('approved', []))}/{br.get('total_stories', 0)} APPROVED, "
+              f"{len(br.get('changes_requested', []))} CHANGES_REQUESTED, "
+              f"{len(br.get('blocked', []))} BLOCKED, {len(br.get('errored', []))} ERROR/MISSING "
+              f"em {len(br.get('rounds', []))} rodada(s)."
+          )
+          if br.get("fix_commits"):
+              print(f"  Commits de correção do batch review: {', '.join(c[:10] for c in br['fix_commits'])}")
+          if br.get("halt_reason"):
+              print(f"  ⚠️  Batch review interrompido (fail-closed): {br['halt_reason']}")
+          if state.get("batch_review_report_path"):
+              print(f"  Relatório consolidado: {state['batch_review_report_path']}")
       pending_review = state.get("marked_review", []) or []
       if pending_review:
-          print(f"Pendentes do SEU review ({state.get('review_handoff','manual')}, "
-                f"{state.get('review_cycles', state.get('max_review_cycles', 3))} ciclo(s) automáticos): "
-                f"{', '.join(pending_review)}")
-          print("  Integradas no branch alvo e marcadas 'review' no sprint-status. "
-                "Feche o review na mão e flippe para 'done' — só então o épico fecha e a retrospective roda.")
+          if br.get("ran"):
+              print(f"Pendentes após batch review (status 'review'): {', '.join(pending_review)}")
+              print(f"  Veja os achados em {state.get('batch_review_report_path') or '(relatório do batch review)'}. "
+                    "Resolva e flippe para 'done' — só então o épico fecha e a retrospective roda.")
+          else:
+              print(f"Pendentes do SEU review ({state.get('review_handoff','manual')}, "
+                    f"{state.get('review_cycles', state.get('max_review_cycles', 3))} ciclo(s) automáticos): "
+                    f"{', '.join(pending_review)}")
+              print("  Integradas no branch alvo e marcadas 'review' no sprint-status. "
+                    "Feche o review na mão e flippe para 'done' — só então o épico fecha e a retrospective roda.")
       blocked = state.get("blocked_stories", []) or []
       if blocked:
           print(f"Bloqueadas por dependência cross-épico (nenhum agente gasto): {', '.join(blocked)}")
@@ -2360,7 +2650,7 @@ edges:
     to: build_waves
   - from: migration_dag
     to: mark_done
-  - from: mark_done
+  - from: batch_review
     to: verify_epic
   - from: verify_epic
     to: decide_retro
