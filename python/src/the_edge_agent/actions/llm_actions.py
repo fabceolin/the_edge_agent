@@ -42,10 +42,106 @@ Example:
 
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import time
 from typing import Any, Callable, Dict, Optional
+
+
+class _ShellIdleTimeout(Exception):
+    """Raised when a shell provider emits no output for idle_timeout seconds."""
+
+    def __init__(self, idle_timeout: float):
+        super().__init__(
+            f"Shell command idle-timed out after {idle_timeout:g}s with no output"
+        )
+        self.idle_timeout = idle_timeout
+
+
+def _terminate_process_group(
+    proc: Any,
+    *,
+    started_new_session: bool,
+    grace_seconds: float = 0.25,
+    kill_proc_fallback: bool = True,
+) -> None:
+    """Terminate a child process and every descendant in its dedicated process group.
+
+    Safety invariants:
+    - Only signals ``-pgid`` on POSIX when ``start_new_session=True`` was used AND
+      ``pgid != os.getpgrp()`` (never signals the caller's own process group).
+    - Because ``start_new_session=True`` sets ``pgid == proc.pid``, signaling
+      ``proc.pid`` still cleans up orphaned grandchildren after ``proc`` exits.
+    - Falls back to ``proc.kill()`` on Windows, non-isolated launches, or mocked
+      ``Popen`` objects in unit tests.
+    """
+    pid = getattr(proc, "pid", None)
+    signaled_pg = False
+    if started_new_session and os.name != "nt" and isinstance(pid, int) and pid > 0:
+        try:
+            my_pgid = os.getpgrp()
+        except OSError:
+            my_pgid = -1
+        if pid != my_pgid:
+            # Reap an already-exited direct child first so a zombie alone does
+            # not make os.killpg(pid, 0) report an occupied process group.
+            try:
+                proc.poll()
+            except Exception:
+                pass
+            try:
+                os.killpg(pid, signal.SIGTERM)
+                signaled_pg = True
+            except (ProcessLookupError, OSError):
+                signaled_pg = False
+            if signaled_pg:
+                deadline = time.monotonic() + max(0.0, grace_seconds)
+                while time.monotonic() < deadline:
+                    try:
+                        proc.poll()
+                    except Exception:
+                        pass
+                    try:
+                        os.killpg(pid, 0)
+                    except (ProcessLookupError, OSError):
+                        break
+                    time.sleep(0.02)
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
+
+    if kill_proc_fallback and not signaled_pg:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.poll()
+    except Exception:
+        pass
+
+
+def _close_proc_pipes(proc: Any) -> None:
+    """Best-effort close of open stdio pipes on a Popen object."""
+    for stream_name in ("stdin", "stdout", "stderr"):
+        stream = getattr(proc, stream_name, None)
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+def _resolve_positive_float(value: Any, default: Optional[float] = None) -> Optional[float]:
+    if value is None or value == "":
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
 
 
 def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
@@ -413,6 +509,18 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         provider_timeout = (
             timeout if timeout is not None else config.get("timeout", 300)
         )
+        provider_idle_timeout = _resolve_positive_float(
+            kwargs.get("idle_timeout")
+            if kwargs.get("idle_timeout") is not None
+            else config.get("idle_timeout"),
+            default=None,
+        )
+        pipe_drain_grace = _resolve_positive_float(
+            kwargs.get("pipe_drain_grace")
+            if kwargs.get("pipe_drain_grace") is not None
+            else config.get("pipe_drain_grace"),
+            default=2.0,
+        )
         stdin_mode = config.get("stdin_mode", "pipe")
 
         # Set up environment
@@ -465,8 +573,14 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         if os.environ.get("TEA_SHELL_VERBOSE", "").lower() in ("1", "true", "yes"):
             verbose = True
 
+        started_new_session = os.name != "nt"
+        popen_extra: Dict[str, Any] = {}
+        if started_new_session:
+            popen_extra["start_new_session"] = True
+
+        proc = None
+        temp_path = None
         try:
-            temp_path = None
             if prompt_in_args:
                 # Prompt already in args, no stdin needed
                 proc = subprocess.Popen(
@@ -475,6 +589,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     stderr=subprocess.PIPE,
                     text=True,
                     env=env,
+                    **popen_extra,
                 )
             elif stdin_mode == "pipe":
                 proc = subprocess.Popen(
@@ -484,14 +599,15 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     stderr=subprocess.PIPE,
                     text=True,
                     env=env,
+                    **popen_extra,
                 )
-                # Verbose mode feeds stdin inside the selector loop below
+                # Selector mode feeds stdin inside the loop below
                 # (interleaved with stdout/stderr drains) so a >64KB prompt
                 # cannot deadlock when the child writes to stderr/stdout
-                # before consuming all of stdin. Non-verbose mode hands stdin
-                # to communicate(), which manages flush/close (Python 3.13
-                # raises "I/O operation on closed file" if we close stdin
-                # manually here).
+                # before consuming all of stdin. Non-verbose mode without
+                # idle_timeout hands stdin to communicate(), which manages
+                # flush/close (Python 3.13 raises "I/O operation on closed
+                # file" if we close stdin manually here).
             elif stdin_mode == "file":
                 # Write to temp file for very large contexts
                 with tempfile.NamedTemporaryFile(
@@ -507,6 +623,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     stderr=subprocess.PIPE,
                     text=True,
                     env=env,
+                    **popen_extra,
                 )
             else:
                 return {
@@ -514,8 +631,9 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     "success": False,
                 }
 
-            # TEA-LLM-004.1: Read output - line by line if verbose, else all at once
-            if verbose:
+            # TEA-LLM-004.1: Read output - multiplexed loop when verbose or
+            # idle_timeout is enabled; otherwise communicate() all at once.
+            if verbose or provider_idle_timeout is not None:
                 # Multiplex stdin/stdout/stderr so neither side can deadlock
                 # on a full pipe buffer (~64KB on Linux). Use os.read/os.write
                 # on the raw fds so a chunk without a newline (e.g., a long
@@ -524,66 +642,142 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                 import selectors
 
                 sel = selectors.DefaultSelector()
-                sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
-                sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
-
-                stdin_bytes = b""
-                stdin_offset = 0
-                if proc.stdin is not None:
-                    stdin_bytes = prompt_text.encode("utf-8")
-                    sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
-
                 stdout_chunks: list = []
                 stderr_chunks: list = []
-                start_time = time.time()
-                while sel.get_map():
-                    if time.time() - start_time > provider_timeout:
-                        proc.kill()
-                        raise subprocess.TimeoutExpired(full_command, provider_timeout)
-                    for key, _ in sel.select(timeout=1.0):
-                        if key.data == "stdin":
-                            if stdin_offset >= len(stdin_bytes):
-                                sel.unregister(key.fileobj)
-                                try:
-                                    key.fileobj.close()
-                                except Exception:
-                                    pass
-                                continue
+                try:
+                    sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+                    sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+                    stdin_bytes = b""
+                    stdin_offset = 0
+                    stdin_done = proc.stdin is None
+                    if proc.stdin is not None:
+                        stdin_bytes = prompt_text.encode("utf-8")
+                        if not stdin_bytes:
                             try:
-                                n = os.write(
-                                    key.fileobj.fileno(),
-                                    stdin_bytes[stdin_offset:stdin_offset + 65536],
-                                )
-                            except BrokenPipeError:
-                                sel.unregister(key.fileobj)
-                                try:
-                                    key.fileobj.close()
-                                except Exception:
-                                    pass
-                                continue
-                            stdin_offset += n
-                            if stdin_offset >= len(stdin_bytes):
-                                sel.unregister(key.fileobj)
-                                try:
-                                    key.fileobj.close()
-                                except Exception:
-                                    pass
-                            continue
-                        data = os.read(key.fileobj.fileno(), 4096)
-                        if not data:
-                            sel.unregister(key.fileobj)
-                            continue
-                        text_chunk = data.decode("utf-8", errors="replace")
-                        if key.data == "stdout":
-                            stdout_chunks.append(text_chunk)
-                            sys.stderr.write(text_chunk)
-                            sys.stderr.flush()
+                                proc.stdin.close()
+                            except Exception:
+                                pass
+                            stdin_done = True
                         else:
-                            stderr_chunks.append(text_chunk)
+                            sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+
+                    select_timeout = 1.0
+                    if provider_idle_timeout is not None:
+                        select_timeout = min(select_timeout, provider_idle_timeout / 4.0)
+                    if pipe_drain_grace is not None:
+                        select_timeout = min(select_timeout, pipe_drain_grace / 2.0)
+                    if provider_timeout < 4.0:
+                        select_timeout = min(select_timeout, provider_timeout / 4.0)
+                    select_timeout = max(0.02, select_timeout)
+
+                    start_time = time.monotonic()
+                    last_activity = start_time
+                    child_exited_at: Optional[float] = None
+
+                    while sel.get_map():
+                        now = time.monotonic()
+                        if now - start_time > provider_timeout:
+                            raise subprocess.TimeoutExpired(full_command, provider_timeout)
+                        if (
+                            stdin_done
+                            and provider_idle_timeout is not None
+                            and now - last_activity >= provider_idle_timeout
+                        ):
+                            raise _ShellIdleTimeout(provider_idle_timeout)
+                        if (
+                            child_exited_at is not None
+                            and pipe_drain_grace is not None
+                            and now - child_exited_at >= pipe_drain_grace
+                        ):
+                            # Parent already exited, but an orphaned grandchild
+                            # kept stdout/stderr open. Drain immediately ready
+                            # bytes, then terminate the orphaned process group.
+                            for key, _ in sel.select(timeout=0):
+                                if key.data in ("stdout", "stderr"):
+                                    data = os.read(key.fileobj.fileno(), 4096)
+                                    if data:
+                                        text_chunk = data.decode("utf-8", errors="replace")
+                                        if key.data == "stdout":
+                                            stdout_chunks.append(text_chunk)
+                                            if verbose:
+                                                sys.stderr.write(text_chunk)
+                                                sys.stderr.flush()
+                                        else:
+                                            stderr_chunks.append(text_chunk)
+                            break
+
+                        events = sel.select(timeout=select_timeout)
+                        for key, _ in events:
+                            if key.data == "stdin":
+                                if stdin_offset >= len(stdin_bytes):
+                                    sel.unregister(key.fileobj)
+                                    try:
+                                        key.fileobj.close()
+                                    except Exception:
+                                        pass
+                                    stdin_done = True
+                                    continue
+                                try:
+                                    n = os.write(
+                                        key.fileobj.fileno(),
+                                        stdin_bytes[stdin_offset:stdin_offset + 65536],
+                                    )
+                                except BrokenPipeError:
+                                    sel.unregister(key.fileobj)
+                                    try:
+                                        key.fileobj.close()
+                                    except Exception:
+                                        pass
+                                    stdin_done = True
+                                    continue
+                                if n > 0:
+                                    last_activity = time.monotonic()
+                                stdin_offset += n
+                                if stdin_offset >= len(stdin_bytes):
+                                    sel.unregister(key.fileobj)
+                                    try:
+                                        key.fileobj.close()
+                                    except Exception:
+                                        pass
+                                    stdin_done = True
+                                continue
+                            data = os.read(key.fileobj.fileno(), 4096)
+                            if not data:
+                                sel.unregister(key.fileobj)
+                                continue
+                            last_activity = time.monotonic()
+                            text_chunk = data.decode("utf-8", errors="replace")
+                            if key.data == "stdout":
+                                stdout_chunks.append(text_chunk)
+                                if verbose:
+                                    sys.stderr.write(text_chunk)
+                                    sys.stderr.flush()
+                            else:
+                                stderr_chunks.append(text_chunk)
+
+                        if child_exited_at is None and proc.poll() is not None:
+                            child_exited_at = time.monotonic()
+                finally:
+                    sel.close()
 
                 stdout = "".join(stdout_chunks)
                 stderr = "".join(stderr_chunks)
-                proc.wait(timeout=5)
+                _close_proc_pipes(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_group(
+                        proc, started_new_session=started_new_session
+                    )
+                    proc.wait(timeout=2)
+                # Mop up any orphaned background descendants still alive in the
+                # child's dedicated process group after normal exit.
+                _terminate_process_group(
+                    proc,
+                    started_new_session=started_new_session,
+                    kill_proc_fallback=False,
+                )
             else:
                 # Original behavior - read all at once. Pass input via
                 # communicate() when stdin is a pipe so it manages flush/close
@@ -595,13 +789,11 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     )
                 else:
                     stdout, stderr = proc.communicate(timeout=provider_timeout)
-
-            # Clean up temp file if used
-            if temp_path:
-                try:
-                    os.unlink(temp_path)
-                except Exception:
-                    pass
+                _terminate_process_group(
+                    proc,
+                    started_new_session=started_new_session,
+                    kill_proc_fallback=False,
+                )
 
             if proc.returncode != 0:
                 return {
@@ -694,8 +886,22 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                 result["model_usage"] = model_usage
             return result
 
+        except _ShellIdleTimeout as exc:
+            if proc is not None:
+                _close_proc_pipes(proc)
+                _terminate_process_group(
+                    proc, started_new_session=started_new_session
+                )
+            return {
+                "error": str(exc),
+                "success": False,
+            }
         except subprocess.TimeoutExpired:
-            proc.kill()
+            if proc is not None:
+                _close_proc_pipes(proc)
+                _terminate_process_group(
+                    proc, started_new_session=started_new_session
+                )
             return {
                 "error": f"Shell command timed out after {provider_timeout}s",
                 "success": False,
@@ -706,10 +912,22 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                 "success": False,
             }
         except Exception as e:
+            if proc is not None:
+                _terminate_process_group(
+                    proc,
+                    started_new_session=started_new_session,
+                    kill_proc_fallback=False,
+                )
             return {
                 "error": f"Shell command execution error: {str(e)}",
                 "success": False,
             }
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except Exception:
+                    pass
 
     def _stream_shell_provider(
         shell_provider: str,
@@ -760,6 +978,18 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         provider_timeout = (
             timeout if timeout is not None else config.get("timeout", 300)
         )
+        provider_idle_timeout = _resolve_positive_float(
+            kwargs.get("idle_timeout")
+            if kwargs.get("idle_timeout") is not None
+            else config.get("idle_timeout"),
+            default=None,
+        )
+        pipe_drain_grace = _resolve_positive_float(
+            kwargs.get("pipe_drain_grace")
+            if kwargs.get("pipe_drain_grace") is not None
+            else config.get("pipe_drain_grace"),
+            default=2.0,
+        )
         stdin_mode = config.get("stdin_mode", "pipe")
 
         # Set up environment
@@ -792,6 +1022,13 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         # Check if prompt was passed as arg (contains {prompt} placeholder)
         prompt_in_args = any("{prompt}" in str(a) for a in args)
 
+        started_new_session = os.name != "nt"
+        popen_extra: Dict[str, Any] = {}
+        if started_new_session:
+            popen_extra["start_new_session"] = True
+
+        proc = None
+        temp_path = None
         try:
             if prompt_in_args:
                 # Prompt already in args, no stdin needed
@@ -802,6 +1039,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     text=True,
                     env=env,
                     bufsize=1,  # Line buffered for streaming
+                    **popen_extra,
                 )
             elif stdin_mode == "pipe":
                 proc = subprocess.Popen(
@@ -812,6 +1050,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     text=True,
                     env=env,
                     bufsize=1,  # Line buffered for streaming
+                    **popen_extra,
                 )
                 # Stdin is fed inside the selector loop below (interleaved with
                 # stdout/stderr drains) so a >64KB prompt cannot deadlock when
@@ -831,6 +1070,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     text=True,
                     env=env,
                     bufsize=1,
+                    **popen_extra,
                 )
             else:
                 return {
@@ -849,77 +1089,157 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
             if os.environ.get("TEA_SHELL_VERBOSE", "").lower() in ("1", "true", "yes"):
                 verbose = True
 
-            start_time = time.time()
+            start_time = time.monotonic()
 
             # Multiplex stdin/stdout/stderr so neither side can deadlock on a
             # full pipe buffer (~64KB on Linux). Falls back to a one-shot read
-            # on platforms where pipes aren't selectable (e.g., Windows).
+            # on platforms where pipes aren't selectable (e.g., Windows, mocks).
             stderr_chunks: list = []
+            sel = None
+            selector_ready = False
             try:
                 import selectors
 
                 sel = selectors.DefaultSelector()
                 sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
                 sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
-
                 stdin_bytes = b""
                 stdin_offset = 0
+                stdin_done = proc.stdin is None
                 if proc.stdin is not None:
                     stdin_bytes = prompt_text.encode("utf-8")
-                    sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
-
-                while sel.get_map():
-                    elapsed = time.time() - start_time
-                    if elapsed >= provider_timeout:
-                        proc.kill()
-                        return {
-                            "error": f"Shell command timed out after {provider_timeout}s",
-                            "success": False,
-                        }
-
-                    for key, _ in sel.select(timeout=1.0):
-                        if key.data == "stdin":
-                            if stdin_offset >= len(stdin_bytes):
-                                sel.unregister(key.fileobj)
-                                try:
-                                    key.fileobj.close()
-                                except Exception:
-                                    pass
-                                continue
-                            try:
-                                n = os.write(
-                                    key.fileobj.fileno(),
-                                    stdin_bytes[stdin_offset:stdin_offset + 65536],
-                                )
-                            except BrokenPipeError:
-                                sel.unregister(key.fileobj)
-                                try:
-                                    key.fileobj.close()
-                                except Exception:
-                                    pass
-                                continue
-                            stdin_offset += n
-                            if stdin_offset >= len(stdin_bytes):
-                                sel.unregister(key.fileobj)
-                                try:
-                                    key.fileobj.close()
-                                except Exception:
-                                    pass
-                            continue
-                        data = os.read(key.fileobj.fileno(), 4096)
-                        if not data:
-                            sel.unregister(key.fileobj)
-                            continue
-                        text_chunk = data.decode("utf-8", errors="replace")
-                        if key.data == "stdout":
-                            full_content.append(text_chunk)
-                            chunk_count += 1
-                            if verbose:
-                                sys.stderr.write(text_chunk)
-                                sys.stderr.flush()
-                        else:
-                            stderr_chunks.append(text_chunk)
+                    if not stdin_bytes:
+                        try:
+                            proc.stdin.close()
+                        except Exception:
+                            pass
+                        stdin_done = True
+                    else:
+                        sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+                selector_ready = True
             except Exception:
+                if sel is not None:
+                    try:
+                        sel.close()
+                    except Exception:
+                        pass
+                    sel = None
+                selector_ready = False
+
+            if selector_ready and sel is not None:
+                try:
+                    select_timeout = 1.0
+                    if provider_idle_timeout is not None:
+                        select_timeout = min(select_timeout, provider_idle_timeout / 4.0)
+                    if pipe_drain_grace is not None:
+                        select_timeout = min(select_timeout, pipe_drain_grace / 2.0)
+                    if provider_timeout < 4.0:
+                        select_timeout = min(select_timeout, provider_timeout / 4.0)
+                    select_timeout = max(0.02, select_timeout)
+
+                    last_activity = start_time
+                    child_exited_at: Optional[float] = None
+
+                    while sel.get_map():
+                        now = time.monotonic()
+                        if now - start_time >= provider_timeout:
+                            _close_proc_pipes(proc)
+                            _terminate_process_group(
+                                proc, started_new_session=started_new_session
+                            )
+                            return {
+                                "error": f"Shell command timed out after {provider_timeout}s",
+                                "success": False,
+                            }
+                        if (
+                            stdin_done
+                            and provider_idle_timeout is not None
+                            and now - last_activity >= provider_idle_timeout
+                        ):
+                            _close_proc_pipes(proc)
+                            _terminate_process_group(
+                                proc, started_new_session=started_new_session
+                            )
+                            return {
+                                "error": f"Shell command idle-timed out after {provider_idle_timeout:g}s with no output",
+                                "success": False,
+                            }
+                        if (
+                            child_exited_at is not None
+                            and pipe_drain_grace is not None
+                            and now - child_exited_at >= pipe_drain_grace
+                        ):
+                            for key, _ in sel.select(timeout=0):
+                                if key.data in ("stdout", "stderr"):
+                                    data = os.read(key.fileobj.fileno(), 4096)
+                                    if data:
+                                        text_chunk = data.decode("utf-8", errors="replace")
+                                        if key.data == "stdout":
+                                            full_content.append(text_chunk)
+                                            chunk_count += 1
+                                            if verbose:
+                                                sys.stderr.write(text_chunk)
+                                                sys.stderr.flush()
+                                        else:
+                                            stderr_chunks.append(text_chunk)
+                            break
+
+                        events = sel.select(timeout=select_timeout)
+                        for key, _ in events:
+                            if key.data == "stdin":
+                                if stdin_offset >= len(stdin_bytes):
+                                    sel.unregister(key.fileobj)
+                                    try:
+                                        key.fileobj.close()
+                                    except Exception:
+                                        pass
+                                    stdin_done = True
+                                    continue
+                                try:
+                                    n = os.write(
+                                        key.fileobj.fileno(),
+                                        stdin_bytes[stdin_offset:stdin_offset + 65536],
+                                    )
+                                except BrokenPipeError:
+                                    sel.unregister(key.fileobj)
+                                    try:
+                                        key.fileobj.close()
+                                    except Exception:
+                                        pass
+                                    stdin_done = True
+                                    continue
+                                if n > 0:
+                                    last_activity = time.monotonic()
+                                stdin_offset += n
+                                if stdin_offset >= len(stdin_bytes):
+                                    sel.unregister(key.fileobj)
+                                    try:
+                                        key.fileobj.close()
+                                    except Exception:
+                                        pass
+                                    stdin_done = True
+                                continue
+                            data = os.read(key.fileobj.fileno(), 4096)
+                            if not data:
+                                sel.unregister(key.fileobj)
+                                continue
+                            last_activity = time.monotonic()
+                            text_chunk = data.decode("utf-8", errors="replace")
+                            if key.data == "stdout":
+                                full_content.append(text_chunk)
+                                chunk_count += 1
+                                if verbose:
+                                    sys.stderr.write(text_chunk)
+                                    sys.stderr.flush()
+                            else:
+                                stderr_chunks.append(text_chunk)
+
+                        if child_exited_at is None and proc.poll() is not None:
+                            child_exited_at = time.monotonic()
+                finally:
+                    sel.close()
+                _close_proc_pipes(proc)
+            else:
                 # Fallback for environments where pipes aren't selectable
                 # (e.g., Windows, mocked subprocess in tests). Feed stdin
                 # synchronously and drain stdout via readline().
@@ -945,23 +1265,26 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                         full_content.append(remaining)
                         chunk_count += 1
 
-            # Wait for process to complete
+            # Wait for process to complete and mop up any leaked descendants.
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
-
-            # Clean up temp file if used
-            if stdin_mode == "file":
-                try:
-                    os.unlink(temp_path)
-                except Exception:
-                    pass
+                _terminate_process_group(
+                    proc, started_new_session=started_new_session
+                )
+                proc.wait(timeout=2)
+            _terminate_process_group(
+                proc,
+                started_new_session=started_new_session,
+                kill_proc_fallback=False,
+            )
 
             if stderr_chunks:
                 stderr_output = "".join(stderr_chunks)
-            else:
+            elif not selector_ready:
                 stderr_output = proc.stderr.read() if proc.stderr else ""
+            else:
+                stderr_output = ""
 
             if proc.returncode != 0:
                 return {
@@ -984,10 +1307,22 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                 "success": False,
             }
         except Exception as e:
+            if proc is not None:
+                _terminate_process_group(
+                    proc,
+                    started_new_session=started_new_session,
+                    kill_proc_fallback=False,
+                )
             return {
                 "error": f"Shell command execution error: {str(e)}",
                 "success": False,
             }
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except Exception:
+                    pass
 
     def llm_call(
         state,

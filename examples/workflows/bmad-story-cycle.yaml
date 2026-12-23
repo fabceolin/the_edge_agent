@@ -141,7 +141,8 @@ settings:
         - "{model}"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     # Cross-model adversarial reviewer inside agy: default review_model=claude-opus-5-5-high
     # (uses the separate Claude/GPT quota pool in agy alongside Gemini 4 dev tiers).
     agy_review: *agy_model
@@ -156,7 +157,8 @@ settings:
         - "gemini-4-hydrogen-low"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     agy_small:
       command: agy
       args:
@@ -168,7 +170,8 @@ settings:
         - "gemini-4-hydrogen-medium"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     agy_standard:
       command: agy
       args:
@@ -180,7 +183,8 @@ settings:
         - "gemini-4-carbon-medium"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     agy_transversal:
       command: agy
       args:
@@ -192,7 +196,8 @@ settings:
         - "gemini-4-carbon-high"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     agy_high_risk:
       command: agy
       args:
@@ -204,7 +209,8 @@ settings:
         - "gemini-4-neon-high"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     agy_frontier:
       command: agy
       args:
@@ -216,7 +222,8 @@ settings:
         - "gemini-4-neon-xhigh"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     agy_finish:
       command: agy
       args:
@@ -228,7 +235,8 @@ settings:
         - "gemini-4-hydrogen-low"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     codex: &codex_xhigh
       command: codex
       args:
@@ -241,7 +249,8 @@ settings:
         - "-"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     # Reviewer forte e configurável: por default review_model=gpt-5.6-sol.
     codex_review: *codex_xhigh
     # Claude Code reviewer. The model is passed through to Claude Code's --model flag;
@@ -260,7 +269,8 @@ settings:
         - "--autocompact"
         - "1M"
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     claude:
       command: claude
       args:
@@ -275,42 +285,50 @@ settings:
         - "--autocompact"
         - "1M"
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     claude_trivial:
       command: claude
       args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--autocompact", "1M"]
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     claude_small:
       command: claude
       args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--effort", "medium", "--autocompact", "1M"]
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     claude_standard:
       command: claude
       args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "high", "--autocompact", "1M"]
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     claude_transversal:
       command: claude
       args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "xhigh", "--autocompact", "1M"]
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     claude_high_risk:
       command: claude
       args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "high", "--autocompact", "1M"]
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     claude_frontier:
       command: claude
       args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-fable-5", "--effort", "xhigh", "--autocompact", "1M"]
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     claude_finish:
       command: claude
       args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--effort", "low", "--autocompact", "1M"]
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     codex_trivial:
       command: codex
       args:
@@ -323,7 +341,8 @@ settings:
         - "-"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     codex_small:
       command: codex
       args:
@@ -336,7 +355,8 @@ settings:
         - "-"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     codex_standard:
       command: codex
       args:
@@ -349,7 +369,8 @@ settings:
         - "-"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     codex_transversal:
       command: codex
       args:
@@ -362,7 +383,8 @@ settings:
         - "-"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     codex_high_risk:
       command: codex
       args:
@@ -375,7 +397,8 @@ settings:
         - "-"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     codex_frontier:
       command: codex
       args:
@@ -388,7 +411,8 @@ settings:
         - "-"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     # A finalização só é alcançada por APPROVED e continua obrigada a rerodar a suíte e
     # recusar árvores incoerentes. O modelo barato executa o protocolo; não decide qualidade.
     codex_finish:
@@ -403,7 +427,8 @@ settings:
         - "-"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
 
 nodes:
   # ============================================================================
@@ -483,7 +508,8 @@ nodes:
       provider: shell
       shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
       model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
-      timeout: 108000
+      timeout: 3600
+      idle_timeout: 900
       messages:
         - role: user
           content: |
@@ -498,6 +524,7 @@ nodes:
             - Se `python3 _bmad/scripts/resolve_customization.py` falhar, use os defaults de `_bmad/bmm/config.yaml`.
             - ZERO intervenção humana: não pergunte; registre dúvidas em open-questions no final da story.
             - Análise exaustiva: seção {{ state.epic_key }} em `_bmad-output/planning-artifacts/epics.md`, CLAUDE.md, `**/project-context.md`, docs de arquitetura, e o CÓDIGO REAL dos módulos que a story menciona.
+            - **Higiene de processos em background:** antes de imprimir `CREATED:`, encerre qualquer background task aberta (`manage_task(action="list")` / `kill`) para o CLI headless finalizar limpo.
 
             Imprima `CREATED: <path>` ao final.
     output: create_output
@@ -536,6 +563,7 @@ nodes:
       shell_provider: "{{ state.dev_provider | default('claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy'), true) }}"
       model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 7200
+      idle_timeout: 1800
       messages:
         - role: user
           content: |
@@ -580,6 +608,7 @@ nodes:
             {% if not state.in_worktree %}NÃO faça commit de git ainda — isso acontece depois da revisão (nó finish).{% endif %}
 
             Ao final resuma: o que foi implementado, testes (baseline antes, total depois, comando + resultado real, não alegado), resultado do lint/typecheck (ou por que não rodou), e lista de arquivos alterados.
+            ⚠️ **HIGIENE DE PROCESSOS EM BACKGROUND.** Antes de encerrar e imprimir `DEV_DONE`, liste qualquer task/processo em background ainda ativo (ex.: `manage_task(action="list")`) e encerre todos (`kill`) — timers ou processos filhos abertos (ex.: `node -e`, servidores, watchers) impedem o CLI headless de finalizar e travam a wave.
             Imprima `DEV_DONE` ao final, e `VERIFICATION_INCOMPLETE: true` numa linha própria SE (e só se) o item de orçamento de tempo acima se aplicou.
     output: dev_output
 
@@ -636,6 +665,7 @@ nodes:
       shell_provider: "{{ state.review_provider | default('claude_review' if state.review_harness == 'claude' else ('codex_review' if state.review_harness == 'codex' else 'agy_review'), true) }}"
       model: "{{ state.review_model or ('claude-opus-5' if state.review_harness == 'claude' else ('gpt-5.6-sol' if state.review_harness == 'codex' else 'claude-opus-5-5-high')) }}"
       timeout: 3600
+      idle_timeout: 1200
       messages:
         - role: user
           content: |
@@ -672,6 +702,8 @@ nodes:
             Use `FRONTIER` se qualquer finding high revelar requisito ausente ou tocar contrato
             público, schema/migration, concorrência, idempotência, consistência distribuída,
             arquitetura, segurança/auth, integridade de dados ou causa-raiz ainda desconhecida.
+
+            ⚠️ **HIGIENE DE PROCESSOS EM BACKGROUND.** Antes de encerrar o turno, liste e mate qualquer task/processo em background ainda ativo (`manage_task(action="list")` / `kill`) para o CLI headless finalizar limpo.
     output: review_output
 
   - name: check_review_status
@@ -795,6 +827,7 @@ nodes:
       shell_provider: "{{ state.active_fix_provider | default('claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy'), true) }}"
       model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
+      idle_timeout: 1200
       messages:
         - role: user
           content: |
@@ -810,7 +843,7 @@ nodes:
             Resultado do review:
             {{ state.review_output if state.review_output is string else (state.review_output.get('content','') if state.review_output else '') }}
 
-            Resuma o que foi corrigido e quais testes confirmam a correção. Imprima `FIX_DONE` ao final.
+            Resuma o que foi corrigido e quais testes confirmam a correção. Antes de encerrar, mate qualquer background task ainda ativa (`manage_task(action="list")` / `kill`). Imprima `FIX_DONE` ao final.
     output: dev_output
 
   - name: post_fix
@@ -836,6 +869,7 @@ nodes:
       shell_provider: "{{ state.finish_provider | default('claude_finish' if state.dev_harness == 'claude' else ('codex_finish' if state.dev_harness == 'codex' else 'agy_finish'), true) }}"
       model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 1800
+      idle_timeout: 900
       messages:
         - role: user
           content: |
@@ -857,7 +891,7 @@ nodes:
             {% if not state.in_worktree %}5. Atualize `{{ state.sprint_status_path }}`: `development_status["{{ state.story_key }}"] = "{% if state.review_handoff == 'manual' and state.review_status != 'APPROVED' %}review{% else %}done{% endif %}"` e `last_updated` para hoje, preservando comentários/definições. Commit só esse arquivo (`git add <path>`){% else %}5. **NÃO edite `{{ state.sprint_status_path }}`** — a marcação de status é externa e serializada (fora deste worktree). Só commit os arquivos da story no branch do worktree.{% endif %}
             6. Atualize a story file: Status -> "{% if state.review_handoff == 'manual' and state.review_status != 'APPROVED' %}review{% else %}done{% endif %}".
 
-            Retorne committed=true/false, o SHA (`git rev-parse HEAD`), se sprint-status foi atualizado (false se in_worktree), e notas. Imprima `FINISH_DONE` ao final.
+            Retorne committed=true/false, o SHA (`git rev-parse HEAD`), se sprint-status foi atualizado (false se in_worktree), e notas. Antes de encerrar, encerre qualquer background task ainda ativa (`manage_task(action="list")` / `kill`). Imprima `FINISH_DONE` ao final.
     output: finish_output
 
   - name: summary

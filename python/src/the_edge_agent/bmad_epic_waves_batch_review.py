@@ -42,7 +42,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import yaml
 
@@ -577,6 +577,7 @@ Batch: `{batch.batch_id}` — {batch.title} (Round #{round_num})
 - NEVER run `git push`, `git add`, `git commit`, `git reset`, `git checkout`, `git stash`, or any destructive or production/deploy command.
 - You may inspect files with read/grep tools and run read-only `git diff` / `git show` / `git log` commands.
 - **Credential hygiene:** NEVER echo real credentials, API keys, tokens, or sensitive production PII in your output.
+- **Background-process hygiene:** Before outputting your final response, make sure no background task or child process remains running (if your harness provides task management such as `manage_task`, list and kill all active tasks so the headless CLI exits cleanly).
 {extra_section}
 ## WHAT TO REVIEW
 Review EVERY story in this batch ({expected_ids}) against the ACTUAL code currently at HEAD `{head_sha}` (not just the original merge commit, because later stories or post-integration fixes may have modified or resolved things — verify every potential finding directly on disk!).
@@ -667,6 +668,7 @@ Comunique-se em {communication_language}.
 - Este repositório pode conter arquivos sujos ou não rastreados de outras sessões: **NUNCA** toque, limpe ou inclua arquivos fora do escopo destas correções.
 - Commite APENAS os arquivos que você alterou/criou por nome explícito (`git add <file1> <file2>` e `git commit --only <file1> <file2> -m "..."`).
 - **Higiene de credencial:** nunca materialize segredos/senhas/PII real em arquivo ou saída.
+- **Higiene de processos em background:** antes de encerrar e imprimir `BATCH_FIX_DONE`, confirme que nenhuma task/processo em background ficou ativo (ex.: `manage_task(action="list")` e `kill` em qualquer task pendente) para o CLI headless finalizar sem travar.
 {extra_section}
 ## STORIES COM CHANGES_REQUESTED
 {chr(10).join(story_summary_lines) or '- (apenas falha da suíte de integração)'}
@@ -1030,6 +1032,189 @@ ReviewRunner = Callable[[ProviderSpec, str, Path, str, int], tuple[int, str, str
 FixRunner = Callable[[str, str, str, Path, int], tuple[int, str, str]]
 
 
+def _run_cli_with_process_group(
+    cmd: Sequence[str],
+    *,
+    prompt: str,
+    cwd: Path,
+    timeout: float,
+    idle_timeout: float | None = None,
+    pipe_drain_grace: float = 2.0,
+) -> tuple[int, str, str]:
+    """Run a CLI subprocess in its own process group with idle & orphan-pipe guards.
+
+    Raises ``subprocess.TimeoutExpired`` when either ``timeout`` or ``idle_timeout``
+    elapses, after terminating the entire process group so leaked grandchildren
+    never keep pipes open or outlive the runner.
+    """
+    import selectors
+    import time
+
+    from the_edge_agent.actions.llm_actions import (
+        _close_proc_pipes,
+        _terminate_process_group,
+    )
+
+    started_new_session = os.name != "nt"
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "cwd": str(cwd),
+        "text": True,
+    }
+    if started_new_session:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(list(cmd), **popen_kwargs)
+    effective_idle = (
+        float(idle_timeout)
+        if idle_timeout is not None and float(idle_timeout) > 0
+        else None
+    )
+    drain_grace = max(0.05, float(pipe_drain_grace))
+
+    sel = selectors.DefaultSelector()
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+        stdin_bytes = prompt.encode("utf-8")
+        stdin_offset = 0
+        stdin_done = proc.stdin is None
+        if proc.stdin is not None:
+            if not stdin_bytes:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                stdin_done = True
+            else:
+                sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+
+        select_timeout = 1.0
+        if effective_idle is not None:
+            select_timeout = min(select_timeout, effective_idle / 4.0)
+        select_timeout = min(select_timeout, drain_grace / 2.0)
+        if timeout < 4.0:
+            select_timeout = min(select_timeout, timeout / 4.0)
+        select_timeout = max(0.02, select_timeout)
+
+        start = time.monotonic()
+        last_activity = start
+        child_exited_at: float | None = None
+
+        while sel.get_map():
+            now = time.monotonic()
+            if now - start > timeout:
+                raise subprocess.TimeoutExpired(
+                    list(cmd),
+                    timeout,
+                    output="".join(stdout_chunks),
+                    stderr="".join(stderr_chunks),
+                )
+            if (
+                stdin_done
+                and effective_idle is not None
+                and now - last_activity >= effective_idle
+            ):
+                raise subprocess.TimeoutExpired(
+                    list(cmd),
+                    effective_idle,
+                    output="".join(stdout_chunks),
+                    stderr=(
+                        "".join(stderr_chunks)
+                        + f"\nidle-timed out after {effective_idle:g}s with no output"
+                    ).strip(),
+                )
+            if child_exited_at is not None and now - child_exited_at >= drain_grace:
+                for key, _ in sel.select(timeout=0):
+                    if key.data in ("stdout", "stderr"):
+                        data = os.read(key.fileobj.fileno(), 4096)
+                        if data:
+                            chunk = data.decode("utf-8", errors="replace")
+                            if key.data == "stdout":
+                                stdout_chunks.append(chunk)
+                            else:
+                                stderr_chunks.append(chunk)
+                break
+
+            events = sel.select(timeout=select_timeout)
+            for key, _ in events:
+                if key.data == "stdin":
+                    if stdin_offset >= len(stdin_bytes):
+                        sel.unregister(key.fileobj)
+                        try:
+                            key.fileobj.close()
+                        except Exception:
+                            pass
+                        stdin_done = True
+                        continue
+                    try:
+                        n = os.write(
+                            key.fileobj.fileno(),
+                            stdin_bytes[stdin_offset:stdin_offset + 65536],
+                        )
+                    except BrokenPipeError:
+                        sel.unregister(key.fileobj)
+                        try:
+                            key.fileobj.close()
+                        except Exception:
+                            pass
+                        stdin_done = True
+                        continue
+                    if n > 0:
+                        last_activity = time.monotonic()
+                    stdin_offset += n
+                    if stdin_offset >= len(stdin_bytes):
+                        sel.unregister(key.fileobj)
+                        try:
+                            key.fileobj.close()
+                        except Exception:
+                            pass
+                        stdin_done = True
+                    continue
+                data = os.read(key.fileobj.fileno(), 4096)
+                if not data:
+                    sel.unregister(key.fileobj)
+                    continue
+                last_activity = time.monotonic()
+                chunk = data.decode("utf-8", errors="replace")
+                if key.data == "stdout":
+                    stdout_chunks.append(chunk)
+                else:
+                    stderr_chunks.append(chunk)
+
+            if child_exited_at is None and proc.poll() is not None:
+                child_exited_at = time.monotonic()
+    except subprocess.TimeoutExpired:
+        _close_proc_pipes(proc)
+        _terminate_process_group(proc, started_new_session=started_new_session)
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        raise
+    finally:
+        sel.close()
+
+    _close_proc_pipes(proc)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc, started_new_session=started_new_session)
+        proc.wait(timeout=2)
+    _terminate_process_group(
+        proc,
+        started_new_session=started_new_session,
+        kill_proc_fallback=False,
+    )
+    return proc.returncode, "".join(stdout_chunks).strip(), "".join(stderr_chunks)
+
+
 def default_review_runner(
     spec: ProviderSpec,
     prompt: str,
@@ -1044,19 +1229,16 @@ def default_review_runner(
         if tmp_out.exists():
             tmp_out.unlink()
     cmd = build_review_command(spec, codex_out_path=tmp_out)
-    proc = subprocess.run(
+    rc, stdout, stderr = _run_cli_with_process_group(
         cmd,
-        input=prompt,
-        cwd=str(repo_path),
-        text=True,
-        capture_output=True,
+        prompt=prompt,
+        cwd=repo_path,
         timeout=spec.timeout,
+        idle_timeout=min(spec.timeout, 1200),
     )
     if tmp_out is not None and tmp_out.exists():
         stdout = tmp_out.read_text(encoding="utf-8", errors="replace").strip()
-    else:
-        stdout = (proc.stdout or "").strip()
-    return proc.returncode, stdout, (proc.stderr or "")
+    return rc, stdout, stderr
 
 
 def default_fix_runner(
@@ -1067,15 +1249,13 @@ def default_fix_runner(
     timeout: int,
 ) -> tuple[int, str, str]:
     cmd = build_fix_command(harness, model)
-    proc = subprocess.run(
+    return _run_cli_with_process_group(
         cmd,
-        input=prompt,
-        cwd=str(repo_path),
-        text=True,
-        capture_output=True,
+        prompt=prompt,
+        cwd=repo_path,
         timeout=timeout,
+        idle_timeout=min(timeout, 1500),
     )
-    return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "")
 
 
 # ---------------------------------------------------------------------------

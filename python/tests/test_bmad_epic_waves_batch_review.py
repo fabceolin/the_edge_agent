@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -912,4 +914,105 @@ def test_cli_main_from_sprint_status(tmp_path: Path, monkeypatch) -> None:
     assert rc == 0
     ss = yaml.safe_load((repo / "_bmad-output/implementation-artifacts/sprint-status.yaml").read_text())["development_status"]
     assert ss["111-2-a"] == "done"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group isolation tests")
+def test_run_cli_with_process_group_kills_orphan_and_enforces_idle_timeout(tmp_path: Path) -> None:
+    import time
+    import the_edge_agent.bmad_epic_waves_batch_review as mod
+
+    def pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    # 1. Parent exits cleanly after spawning a leaked grandchild holding stdout open.
+    pid_file_1 = tmp_path / "orphan1.pid"
+    script_1 = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(pid_file_1)!r}, 'w').write(str(child.pid))\n"
+        "print('REVIEW_OK', flush=True)\n"
+    )
+    t0 = time.monotonic()
+    rc, stdout, _ = mod._run_cli_with_process_group(
+        [sys.executable, "-c", script_1],
+        prompt="",
+        cwd=tmp_path,
+        timeout=15,
+        idle_timeout=5,
+        pipe_drain_grace=0.2,
+    )
+    assert rc == 0
+    assert stdout == "REVIEW_OK"
+    assert time.monotonic() - t0 < 4.0
+    orphan_pid = int(pid_file_1.read_text().strip())
+    time.sleep(0.1)
+    assert not pid_alive(orphan_pid)
+
+    # 2. Parent hangs silently after spawning a grandchild -> idle_timeout kills both.
+    pid_file_2 = tmp_path / "orphan2.pid"
+    script_2 = (
+        "import os, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(pid_file_2)!r}, 'w').write(f'{{os.getpid()}},{{child.pid}}')\n"
+        "print('STARTED', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    t1 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+        mod._run_cli_with_process_group(
+            [sys.executable, "-c", script_2],
+            prompt="",
+            cwd=tmp_path,
+            timeout=30,
+            idle_timeout=0.4,
+            pipe_drain_grace=0.2,
+        )
+    assert time.monotonic() - t1 < 4.0
+    assert "idle-timed out" in (exc_info.value.stderr or "")
+    p_pid, c_pid = (int(x) for x in pid_file_2.read_text().strip().split(","))
+    time.sleep(0.1)
+    assert not pid_alive(p_pid)
+    assert not pid_alive(c_pid)
+
+
+def test_batch_review_and_fix_prompts_include_background_task_hygiene(tmp_path: Path) -> None:
+    import the_edge_agent.bmad_epic_waves_batch_review as mod
+
+    story = mod.StoryReviewInput(
+        key="111-2-a",
+        short_id="111-2",
+        epic_num="111",
+        story_file="_bmad-output/implementation-artifacts/111-2-a.md",
+        merge_sha="abc1234",
+        files_changed=("a.py",),
+    )
+    batch = mod.ReviewBatch(
+        batch_id="batch-1",
+        title="Epic 111",
+        epic_num="111",
+        stories=(story,),
+    )
+    review_prompt = mod.build_batch_review_prompt(
+        batch=batch,
+        repo_path=str(tmp_path),
+        head_sha="deadbeef",
+        round_num=1,
+    )
+    assert "manage_task" in review_prompt
+    fix_prompt = mod.build_batch_fix_prompt(
+        repo_path=str(tmp_path),
+        target_branch="main",
+        head_sha="deadbeef",
+        round_num=1,
+        findings=(),
+        stories_to_fix=(),
+    )
+    assert "manage_task" in fix_prompt
+
 
