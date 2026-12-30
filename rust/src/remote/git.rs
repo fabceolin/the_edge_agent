@@ -147,10 +147,9 @@ impl GitUrl {
     pub fn parse(url: &str) -> Option<Self> {
         let (host, remainder) = if let Some(r) = url.strip_prefix("github://") {
             (GitHost::GitHub, r)
-        } else if let Some(r) = url.strip_prefix("gitlab://") {
-            (GitHost::GitLab, r)
         } else {
-            return None;
+            let r = url.strip_prefix("gitlab://")?;
+            (GitHost::GitLab, r)
         };
 
         // Split on @ to get ref
