@@ -59,7 +59,7 @@ setup(
             "parameterized==0.9.0",
             # Test dependencies for optional features
             "openai==2.30.0",  # For LLM/RAG tests (mocked but module must be importable)
-            "litellm==1.95.0",  # For LiteLLM provider tests (TEA-LLM-003)
+            "litellm==1.101.0",  # For LiteLLM provider tests (TEA-LLM-003)
             "requests==2.33.0",  # For web actions tests
             "RestrictedPython==8.4",  # For code execution tests
             "duckdb==1.2.2",  # Pinned: DuckPGQ extension only available up to v1.2.2
@@ -76,12 +76,12 @@ setup(
         "search": [
             "model2vec>=0.3.0",  # TEA-BUILTIN-002.4: Local embeddings (no installed version available)
             "lancedb==0.25.3",  # TEA-BUILTIN-002.5: Persistent vector store
-            "pyarrow==23.0.1",  # Required by lancedb
+            "pyarrow==26.0.1",  # Required by lancedb
             "numpy==2.3.5",
         ],
         "llm": ["openai==2.30.0"],
         "litellm": [
-            "litellm==1.95.0",
+            "litellm==1.101.0",
             "openai==2.30.0",
         ],  # TEA-LLM-003: LiteLLM multi-provider support
         "web": ["requests==2.33.0"],
@@ -121,11 +121,11 @@ setup(
         # TEA-LTM-012: PostgreSQL support for SQLAlchemy LTM backend
         "ltm-postgres": ["psycopg2-binary==2.9.11", "sqlalchemy==2.0.44"],
         # TEA-BUILTIN-012.2: Cloud secrets backends
-        "aws": ["boto3==1.42.77"],
+        "aws": ["boto3==1.43.1"],
         "azure": ["azure-identity==1.25.3", "azure-keyvault-secrets==4.10.0"],
         "gcp": ["google-cloud-secret-manager==2.27.0"],
         "secrets": [
-            "boto3==1.42.77",
+            "boto3==1.43.1",
             "azure-identity==1.25.3",
             "azure-keyvault-secrets==4.10.0",
             "google-cloud-secret-manager==2.27.0",
@@ -156,7 +156,7 @@ setup(
         ],
         "all": [
             "openai==2.30.0",
-            "litellm==1.95.0",  # TEA-LLM-003: LiteLLM multi-provider support
+            "litellm==1.101.0",  # TEA-LLM-003: LiteLLM multi-provider support
             "numpy==2.3.5",
             "chromadb==1.5.9",
             "requests==2.33.0",
