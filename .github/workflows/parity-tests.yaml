@@ -54,6 +54,9 @@ jobs:
         key: ${{ runner.os }}-cargo-parity-${{ hashFiles('**/Cargo.lock') }}
 
     - name: Install Python package
+      # See python-tests.yaml: GCC 15 needs gnu17 to build janus-swi.
+      env:
+        CFLAGS: -std=gnu17
       run: |
         python -m pip install --upgrade pip
         cd python && pip install -e .[dev]
@@ -97,6 +100,9 @@ jobs:
         bash scripts/install-swi-prolog-from-ppa.sh swi-prolog
 
     - name: Install Python package
+      # See python-tests.yaml: GCC 15 needs gnu17 to build janus-swi.
+      env:
+        CFLAGS: -std=gnu17
       run: |
         python -m pip install --upgrade pip
         cd python && pip install -e .[dev]

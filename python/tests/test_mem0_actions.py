@@ -31,10 +31,9 @@ class MockMem0Client:
         self,
         messages,
         user_id=None,
-        session_id=None,
+        run_id=None,
         agent_id=None,
         metadata=None,
-        **kwargs,
     ):
         """Mock add operation."""
         memory_id = f"mem_{self._next_id}"
@@ -53,23 +52,21 @@ class MockMem0Client:
             "id": memory_id,
             "memory": text.strip(),
             "user_id": user_id,
-            "session_id": session_id,
+            "run_id": run_id,
             "agent_id": agent_id,
             "metadata": metadata or {},
         }
 
-        key = (user_id, session_id, agent_id)
+        key = (user_id, run_id, agent_id)
         if key not in self._memories:
             self._memories[key] = []
         self._memories[key].append(memory)
 
         return {"id": memory_id, "results": [memory]}
 
-    def search(
-        self, query, user_id=None, session_id=None, agent_id=None, top_k=5, **kwargs
-    ):
-        """Mock search operation with fake scores."""
-        key = (user_id, session_id, agent_id)
+    def search(self, query, *, filters=None, top_k=5):
+        """Mock search with the Mem0 2.x signature (scope only in filters)."""
+        key = self._key(filters)
         memories = self._memories.get(key, [])
 
         # Simple "semantic" matching - check if query words in memory
@@ -80,9 +77,14 @@ class MockMem0Client:
 
         return {"results": results}
 
-    def get_all(self, user_id=None, session_id=None, agent_id=None, **kwargs):
-        """Mock get_all operation."""
-        key = (user_id, session_id, agent_id)
+    @staticmethod
+    def _key(filters):
+        filters = filters or {}
+        return tuple(filters.get(k) for k in ("user_id", "run_id", "agent_id"))
+
+    def get_all(self, *, filters=None, top_k=20, page=None, page_size=None):
+        """Mock get_all with the Mem0 2.x signature (scope only in filters)."""
+        key = self._key(filters)
         memories = self._memories.get(key, [])
         return {"results": memories, "total": len(memories)}
 
@@ -115,9 +117,9 @@ class MockMem0Client:
                     return {"deleted": True}
         raise ValueError(f"Memory {memory_id} not found")
 
-    def delete_all(self, user_id=None, session_id=None, agent_id=None, **kwargs):
+    def delete_all(self, user_id=None, run_id=None, agent_id=None):
         """Mock bulk delete operation."""
-        key = (user_id, session_id, agent_id)
+        key = (user_id, run_id, agent_id)
         count = len(self._memories.get(key, []))
         self._memories[key] = []
         return {"deleted_count": count}
@@ -243,12 +245,36 @@ class TestMem0ClientWrapper(unittest.TestCase):
         # Test with overrides
         params = client._get_scope_params(user_id="override_user")
         self.assertEqual(params["user_id"], "override_user")
-        self.assertEqual(params["session_id"], "default_session")
+        self.assertEqual(params["run_id"], "default_session")
 
         # Test with defaults
         params = client._get_scope_params()
         self.assertEqual(params["user_id"], "default_user")
-        self.assertEqual(params["session_id"], "default_session")
+        self.assertEqual(params["run_id"], "default_session")
+
+    def test_scoped_calls_match_mem0_2x_signatures(self):
+        """Every scoped call reaches the SDK with parameters it accepts."""
+        from the_edge_agent.memory.mem0_client import Mem0Client
+
+        for attr in ("_client", "_memory"):
+            with self.subTest(attr=attr):
+                client = Mem0Client(user_id="u1", session_id="s1", agent_id="a1")
+                setattr(client, attr, MockMem0Client())
+                client._ensure_initialized = lambda: True
+
+                self.assertTrue(client.add("likes tea")["success"])
+
+                found = client.search("tea")
+                self.assertTrue(found["success"], found.get("error"))
+                self.assertEqual(len(found["results"]), 1)
+                self.assertEqual(client.search("tea", session_id="s2")["results"], [])
+
+                listed = client.get_all(limit=5)
+                self.assertTrue(listed["success"], listed.get("error"))
+                self.assertEqual(listed["total"], 1)
+
+                deleted = client.delete(delete_all=True)
+                self.assertEqual(deleted["deleted_count"], 1)
 
 
 class TestMem0Actions(unittest.TestCase):

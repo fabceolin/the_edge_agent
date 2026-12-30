@@ -1016,6 +1016,7 @@ Provide the final aggregated result."""
                 processed_task = process_template(task, state)
                 crewai_task = Task(
                     description=processed_task,
+                    expected_output="A complete response to the task",
                     agent=crewai_agents[0],  # Primary agent
                 )
 
