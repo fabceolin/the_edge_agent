@@ -75,9 +75,9 @@ Useful controls:
 - `stop_after_prep`: create missing story files and stop before implementation.
 - `auto_create_stories`: disable only when every candidate story file already exists.
 - `auto_model`: defaults to `true`; classifies complexity plus risk and applies the balanced routing policy below. Set `false` for the conservative single-model path.
-- `dev_harness`: CLI/harness for story creation, development, fixes, finish and LLM orchestration; `agy` (default), `claude`, or `codex`.
+- `dev_harness`: CLI/harness for story creation, development, fixes, finish and LLM orchestration; accepts a canonical family (`agy` default, `claude`, `codex`), any prefix-matching wrapper/path (e.g. `claude-b`, `/home/ubuntu/.local/bin/claude-b`, `codex-work`), or explicit `<family>:<binary>` syntax (e.g. `claude:/opt/bin/my-wrapper`). Optional `dev_harness_command` overrides the executable directly.
 - `dev_model`: model used by story creation, graph/orchestration and the conservative fallback; defaults to `gemini-4-neon-xhigh` (`agy`), `claude-opus-5` (`claude`), or `gpt-5.6-sol` (`codex`). Classified story routes use their explicit policy models.
-- `review_harness`: CLI/harness for adversarial review; `agy` (default), `claude`, or `codex`.
+- `review_harness`: CLI/harness for adversarial review; same harness-agnostic syntax as `dev_harness` (`agy` default, `claude`, `codex`, `claude-b`, `<family>:<binary>`). Optional `review_harness_command` overrides the executable directly.
 - `review_model`: model used for adversarial review; defaults to `claude-opus-5-5-high` (`agy` — cross-model using the separate Claude/GPT quota pool), `claude-opus-5` (`claude`), or `gpt-5.6-sol` (`codex`).
 - `model_tiers`: optional mapping from an effective route to a named shell provider in `bmad-story-cycle.yaml`.
 - `fix_model_tiers`: optional mapping from an effective route to the provider used by the first promoted fix.
