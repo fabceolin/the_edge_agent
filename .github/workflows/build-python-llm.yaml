@@ -53,8 +53,9 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
+          # libutf8proc3: Required by unicode_security4pl.so in SWI-Prolog 11 from the PPA
           # libpython3.12t64 provides libpython3.12.so.1.0 needed by janus.so (t64 = time64 ABI on Ubuntu 24.04)
-          sudo apt-get install -y file libfuse2 libossp-uuid16 wget libpython3.12t64
+          sudo apt-get install -y file libfuse2 libossp-uuid16 libutf8proc3 wget libpython3.12t64
 
       - name: Download Python Full Prolog binary
         uses: actions/download-artifact@v4

@@ -55,8 +55,9 @@ jobs:
           sudo apt-get update
           # libfuse2: Required for running AppImages
           # libossp-uuid16: Required by SWI-Prolog uuid.so module
+          # libutf8proc3: Required by unicode_security4pl.so in SWI-Prolog 11 from the PPA
           # libpython3.12t64: Provides libpython3.12.so.1.0 needed by janus.so (t64 = time64 ABI on Ubuntu 24.04)
-          sudo apt-get install -y file libfuse2 libossp-uuid16 libpython3.12t64
+          sudo apt-get install -y file libfuse2 libossp-uuid16 libutf8proc3 libpython3.12t64
 
       - name: Download Python Full Prolog binary
         uses: actions/download-artifact@v4
