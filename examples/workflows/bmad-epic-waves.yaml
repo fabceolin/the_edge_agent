@@ -66,11 +66,14 @@ description: |
       (`["claude", "codex"]`) ou dicts (`[{"harness":"claude","model":"claude-opus-5","workers":4}, ...]`).
       Quando omitido, usa `review_harness` + `review_model` (mais `review_fallback_harness`
       se configurado).
-    review_fallback_harness (str, opcional: "agy"|"claude"|"codex"): provider de fallback
-      usado automaticamente se o reviewer primário falhar (429/quota/timeout/saída inválida).
+    review_fallback_harness (str, opcional): provider de fallback usado automaticamente
+      se o reviewer primário falhar (429/quota/timeout/saída inválida). Aceita família
+      ("agy"|"claude"|"codex"), wrapper com prefixo (ex.: "claude-b") ou "<família>:<binário>".
+    review_fallback_harness_command (str, opcional): override explícito de executável do fallback.
     review_fallback_model (str, opcional): modelo do fallback reviewer.
     batch_review_fix_harness (str, opcional; default dev_harness): harness do agente de fix
-      consolidado no batch review.
+      consolidado no batch review (mesma sintaxe agnóstica de dev_harness).
+    batch_review_fix_harness_command (str, opcional): override explícito de executável do fix.
     batch_review_fix_model (str, opcional; default dev_model): modelo do agente de fix.
     batch_review_output_dir (str, opcional; default <receipts_dir>/batch-review): diretório
       para prompts, relatórios por lote, progress.json retomável e relatório consolidado.
@@ -91,14 +94,17 @@ description: |
       criação/orquestração e do fallback conservador quando auto_model=false ou não há
       classificação válida
     dev_harness (str, default agy): harness de criação/dev/fix/finish e agentes de
-      orquestração (agy, claude ou codex). Com agy (default), auto_model usa a rota
-      balanceada Gemini 4 (hydrogen-low / hydrogen-medium / carbon-medium / carbon-high /
-      neon-high / neon-xhigh). Com claude, usa sonnet/opus/fable.
+      orquestração. Aceita família ("agy", "claude", "codex"), wrapper com prefixo
+      (ex.: "claude-b", "/home/ubuntu/.local/bin/claude-b", "codex-work") ou sintaxe
+      explícita "<família>:<binário>" (ex.: "claude:/opt/bin/my-wrapper"). Com agy
+      (default), auto_model usa a rota balanceada Gemini 4. Com claude*, usa sonnet/opus/fable.
+    dev_harness_command (str, opcional): override explícito de executável/wrapper para dev_harness.
     review_model (str, default claude-opus-5-5-high no agy, claude-opus-5 no claude,
       gpt-5.6-sol no codex): modelo usado no review das stories
-    review_harness (str, default agy): harness do review (agy, claude ou codex). Por
-      padrão roda `claude-opus-5-5-high` via `agy` (review cross-model usando o segundo
-      pool de quota do `agy`). Passe `review_harness:claude` para usar Claude Code direto.
+    review_harness (str, default agy): harness do review (mesma sintaxe agnóstica de
+      dev_harness: "agy", "claude", "codex", "claude-b", "<família>:<binário>"). Por
+      padrão roda `claude-opus-5-5-high` via `agy`.
+    review_harness_command (str, opcional): override explícito de executável/wrapper para review_harness.
     run_retrospective (bool, default true)
     flip_epic_status (bool, default true)
     dry_run (bool, default false): só computa e loga o plano de ondas, não executa
@@ -165,8 +171,10 @@ state_schema:
   batch_review_auto_fix: bool
   batch_review_providers: list
   review_fallback_harness: str
+  review_fallback_harness_command: str
   review_fallback_model: str
   batch_review_fix_harness: str
+  batch_review_fix_harness_command: str
   batch_review_fix_model: str
   batch_review_output_dir: str
   batch_review_timeout: int
@@ -179,8 +187,12 @@ state_schema:
   review_handoff: str
   dev_model: str
   dev_harness: str
+  dev_harness_family: str
+  dev_harness_command: str
   review_model: str
   review_harness: str
+  review_harness_family: str
+  review_harness_command: str
   review_provider: str       # override avançado; normalmente use review_harness
   run_retrospective: bool
   flip_epic_status: bool
@@ -468,6 +480,19 @@ nodes:
                   break
           if not skills_dir:
               skills_dir = os.path.join(repo, ".claude/skills")
+      from the_edge_agent.bmad_harness import resolve_harness
+      dev_spec = resolve_harness(
+          state.get("dev_harness"),
+          command=state.get("dev_harness_command") or "",
+          default_family="agy",
+          field_name="dev_harness",
+      )
+      review_spec = resolve_harness(
+          state.get("review_harness"),
+          command=state.get("review_harness_command") or "",
+          default_family="agy",
+          field_name="review_harness",
+      )
       return {
           "epic_num": epic_num, "epic_key": epic_key, "epic_label": epic_label,
           "multi_epic": multi_epic, "epic_nums": epic_nums, "epic_keys": epic_keys,
@@ -478,6 +503,12 @@ nodes:
           "skills_dir": skills_dir,
           "story_keys_filter": state.get("story_keys") or [],
           "auto_model": auto_model,
+          "dev_harness": dev_spec.raw,
+          "dev_harness_family": dev_spec.family,
+          "dev_harness_command": dev_spec.command,
+          "review_harness": review_spec.raw,
+          "review_harness_family": review_spec.family,
+          "review_harness_command": review_spec.command,
           "_skip_prep": skip_prep,
       }
     goto:
@@ -508,8 +539,10 @@ nodes:
       communication_language: "{{ state.communication_language }}"
       document_output_language: "{{ state.document_output_language }}"
       user_name: "{{ state.user_name }}"
-      dev_model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      dev_model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       dev_harness: "{{ state.dev_harness | default('agy', true) }}"
+      dev_harness_family: "{{ state.dev_harness_family | default('', true) }}"
+      dev_harness_command: "{{ state.dev_harness_command | default('', true) }}"
     output: prep_create_results
     fan_in: prep_lock
 
@@ -557,8 +590,9 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      shell_provider: "{{ state.dev_harness_family or ('claude' if (state.dev_harness or '').lower().startswith('claude') else ('codex' if (state.dev_harness or '').lower().startswith('codex') else 'agy')) }}"
+      shell_command: "{{ state.dev_harness_command | default('', true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       timeout: 1800
       messages:
         - role: user
@@ -742,8 +776,9 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      shell_provider: "{{ state.dev_harness_family or ('claude' if (state.dev_harness or '').lower().startswith('claude') else ('codex' if (state.dev_harness or '').lower().startswith('codex') else 'agy')) }}"
+      shell_command: "{{ state.dev_harness_command | default('', true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
       messages:
         - role: user
@@ -971,21 +1006,22 @@ nodes:
           print("Nenhuma story despachável nesta rodada (todas bloqueadas ou nada pendente).")
 
       # ---- Complexidade + riscos -> rota efetiva -> providers -----------------
-      dev_harness = str(state.get("dev_harness") or "agy").strip().lower()
-      if dev_harness not in {"agy", "claude", "codex"}:
-          raise ValueError(f"dev_harness inválido: {dev_harness!r}; use 'agy', 'claude' ou 'codex'")
+      from the_edge_agent.bmad_harness import (
+          DEFAULT_DEV_MODELS,
+          DEFAULT_REVIEW_MODELS,
+          resolve_harness,
+      )
+      dev_spec = resolve_harness(
+          state.get("dev_harness"),
+          command=state.get("dev_harness_command") or "",
+          default_family="agy",
+          field_name="dev_harness",
+      )
+      dev_harness = dev_spec.family
+      dev_harness_raw = dev_spec.raw
+      dev_harness_command = dev_spec.command
       ROUTE_ORDER = ["trivial", "small", "standard", "transversal", "high_risk", "frontier"]
       BASE_TIERS = {"trivial", "small", "standard", "frontier"}
-      DEFAULT_DEV_MODELS = {
-          "agy": "gemini-4-neon-xhigh",
-          "claude": "claude-opus-5",
-          "codex": "gpt-5.6-sol",
-      }
-      DEFAULT_REVIEW_MODELS = {
-          "agy": "claude-opus-5-5-high",
-          "claude": "claude-opus-5",
-          "codex": "gpt-5.6-sol",
-      }
       AGY_TIER_PROVIDERS = {
           "trivial": "agy_trivial", "small": "agy_small",
           "standard": "agy_standard", "transversal": "agy_transversal",
@@ -1383,9 +1419,15 @@ nodes:
       if review_mode not in {"per_story", "batch_end"}:
           raise ValueError(f"review_mode inválido: {review_mode!r}; use 'per_story' ou 'batch_end'")
       defer_tests = bool(state.get("defer_tests", False))
-      review_harness = str(state.get("review_harness") or "agy").strip().lower()
-      if review_harness not in {"agy", "claude", "codex"}:
-          raise ValueError(f"review_harness inválido: {review_harness!r}; use 'agy', 'claude' ou 'codex'")
+      review_spec = resolve_harness(
+          state.get("review_harness"),
+          command=state.get("review_harness_command") or "",
+          default_family="agy",
+          field_name="review_harness",
+      )
+      review_harness = review_spec.family
+      review_harness_raw = review_spec.raw
+      review_harness_command = review_spec.command
       review_provider = state.get("review_provider") or f"{review_harness}_review"
       review_model = state.get("review_model") or DEFAULT_REVIEW_MODELS[review_harness]
 
@@ -1418,17 +1460,26 @@ nodes:
               plan_review_batches as _plan_review_batches,
           )
           br_pools, br_fallbacks = _resolve_br_providers(
-              review_harness=review_harness,
+              review_harness=review_harness_raw,
               review_model=review_model,
+              review_harness_command=review_harness_command,
               batch_review_providers=state.get("batch_review_providers"),
               review_fallback_harness=state.get("review_fallback_harness") or "",
               review_fallback_model=state.get("review_fallback_model") or "",
+              review_fallback_command=state.get("review_fallback_harness_command") or "",
               max_parallel=batch_review_max_parallel,
               timeout=int(state.get("batch_review_timeout", 1800)),
           )
-          _fix_h = str(state.get("batch_review_fix_harness") or dev_harness).strip().lower()
-          if _fix_h not in {"agy", "claude", "codex"}:
-              raise ValueError(f"batch_review_fix_harness inválido: {_fix_h!r}; use 'agy', 'claude' ou 'codex'")
+          _raw_fix_h = state.get("batch_review_fix_harness")
+          _raw_fix_cmd = state.get("batch_review_fix_harness_command") or (
+              "" if _raw_fix_h else dev_harness_command
+          )
+          resolve_harness(
+              _raw_fix_h or dev_harness_raw,
+              command=_raw_fix_cmd,
+              default_family="agy",
+              field_name="batch_review_fix_harness",
+          )
           # No modo batch_end, as ondas rodam sem review por story e integram como `review`
           # para que o nó batch_review revise tudo junto ao final.
           review_cycles = 0
@@ -1469,9 +1520,13 @@ nodes:
           "document_output_language": state.get("document_output_language", "Português"),
           "user_name": state.get("user_name", "Fabrício"),
           "dev_model": dev_model,
-          "dev_harness": dev_harness,
+          "dev_harness": dev_harness_raw,
+          "dev_harness_family": dev_harness,
+          "dev_harness_command": dev_harness_command,
           "review_model": review_model,
-          "review_harness": review_harness,
+          "review_harness": review_harness_raw,
+          "review_harness_family": review_harness,
+          "review_harness_command": review_harness_command,
           "test_command": "" if defer_tests else state.get("test_command", ""),
           "defer_tests": defer_tests,
           "target_branch": target_branch,
@@ -1630,15 +1685,17 @@ nodes:
                   _prov_lbl = br_pools[_b.primary_provider_idx % len(br_pools)].label() if br_pools else f"{review_harness}:{review_model}"
                   print(f"  {_b.batch_id} [{_prov_lbl}]: {', '.join(s.key for s in _b.stories)}")
           if auto_model:
-              print("Plano de modelo por story:")
+              _dev_cmd_note = f" cmd={dev_harness_command}" if dev_harness_command != dev_harness else ""
+              _rev_cmd_note = f" cmd={review_harness_command}" if review_harness_command != review_harness else ""
+              print(f"Plano de modelo por story (dev_harness={dev_harness_command}, review_harness={review_harness_command}):")
               for k in keys:
                   t = story_tiers.get(k)
                   r = story_routes.get(k)
                   print(f"  {k}: tier={t or '(nenhum)'} risks={story_risk_flags.get(k) or ['none']} "
                         f"route={r or 'conservative'} model={ROUTE_LABELS.get(r, dev_model)} "
-                        f"dev={tier_providers.get(r, default_dev_provider) if r else default_dev_provider} "
+                        f"dev={tier_providers.get(r, default_dev_provider) if r else default_dev_provider}{_dev_cmd_note} "
                         f"fix={fix_tier_providers.get(r, default_frontier_provider) if r else default_frontier_provider} "
-                        f"review={review_provider}({review_model}) finish={default_finish_provider} "
+                        f"review={review_provider}({review_model}{_rev_cmd_note}) finish={default_finish_provider} "
                         f"test={story_test_levels.get(k, 'skip')}")
           return dict(common_out, final_status="dry_run", waves=[[k for k in w] for w in waves],
                       dot_path=dot_path, worktree_base=wt_base)
@@ -1824,8 +1881,16 @@ nodes:
                       if receipt_path.exists():
                           receipt_path.rename(archive / receipt_path.name)
           payloads[k] = payload
-          _dh = str(state.get("dev_harness") or payload.get("dev_harness") or "agy").strip().lower()
-          _fb = _dh if _dh in ("agy", "claude", "codex") else "agy"
+          from the_edge_agent.bmad_harness import resolve_harness as _resolve_esc_harness
+          _fb = (
+              state.get("dev_harness_family")
+              or payload.get("dev_harness_family")
+              or _resolve_esc_harness(
+                  state.get("dev_harness") or payload.get("dev_harness") or "agy",
+                  default_family="agy",
+                  field_name="dev_harness",
+              ).family
+          )
           payload["dev_provider"] = providers.get(p["to_tier"], _fb)
           payload["fix_provider"] = fix_providers.get(p["to_tier"], f"{_fb}_frontier")
           payload["story_route"] = p["to_tier"]
@@ -2051,8 +2116,9 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      shell_provider: "{{ state.dev_harness_family or ('claude' if (state.dev_harness or '').lower().startswith('claude') else ('codex' if (state.dev_harness or '').lower().startswith('codex') else 'agy')) }}"
+      shell_command: "{{ state.dev_harness_command | default('', true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
       messages:
         - role: user
@@ -2316,8 +2382,19 @@ nodes:
           print("batch_review: nada pendente para revisão em lote — pulando.")
           return {"batch_review_result": {"ran": False}, "batch_review_report_path": ""}
 
-      dev_harness = str(state.get("dev_harness") or "agy").strip().lower()
-      review_harness = str(state.get("review_harness") or "agy").strip().lower()
+      from the_edge_agent.bmad_harness import resolve_harness
+      dev_spec = resolve_harness(
+          state.get("dev_harness"),
+          command=state.get("dev_harness_command") or "",
+          default_family="agy",
+          field_name="dev_harness",
+      )
+      review_spec = resolve_harness(
+          state.get("review_harness"),
+          command=state.get("review_harness_command") or "",
+          default_family="agy",
+          field_name="review_harness",
+      )
       max_parallel = int(state.get("batch_review_max_parallel", 4))
       max_rounds = int(state.get("batch_review_max_rounds", 2))
       raw_autofix = state.get("batch_review_auto_fix")
@@ -2325,17 +2402,30 @@ nodes:
       timeout_s = int(state.get("batch_review_timeout", 1800))
 
       pools, fallbacks = resolve_review_providers(
-          review_harness=review_harness,
+          review_harness=review_spec.raw,
           review_model=state.get("review_model") or "",
+          review_harness_command=review_spec.command,
           batch_review_providers=state.get("batch_review_providers"),
           review_fallback_harness=state.get("review_fallback_harness") or "",
           review_fallback_model=state.get("review_fallback_model") or "",
+          review_fallback_command=state.get("review_fallback_harness_command") or "",
           max_parallel=max_parallel,
           timeout=timeout_s,
       )
       out_dir = str(state.get("batch_review_output_dir") or "").strip()
       if not out_dir and state.get("receipts_dir"):
           out_dir = os.path.join(state["receipts_dir"], "batch-review")
+
+      raw_fix_h = state.get("batch_review_fix_harness")
+      raw_fix_cmd = state.get("batch_review_fix_harness_command") or (
+          "" if raw_fix_h else dev_spec.command
+      )
+      fix_spec = resolve_harness(
+          raw_fix_h or dev_spec.raw,
+          command=raw_fix_cmd,
+          default_family="agy",
+          field_name="batch_review_fix_harness",
+      )
 
       cfg = BatchReviewConfig(
           repo_path=repo,
@@ -2348,7 +2438,8 @@ nodes:
           output_dir=out_dir,
           providers=pools,
           fallback_providers=fallbacks,
-          fix_harness=str(state.get("batch_review_fix_harness") or dev_harness).strip().lower(),
+          fix_harness=fix_spec.raw,
+          fix_command=fix_spec.command,
           fix_model=str(state.get("batch_review_fix_model") or state.get("dev_model") or "").strip(),
           fix_timeout=int(state.get("batch_review_fix_timeout", 3600)),
           max_stories_per_batch=int(state.get("batch_review_max_stories", 4)),
@@ -2508,8 +2599,9 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      shell_provider: "{{ state.dev_harness_family or ('claude' if (state.dev_harness or '').lower().startswith('claude') else ('codex' if (state.dev_harness or '').lower().startswith('codex') else 'agy')) }}"
+      shell_command: "{{ state.dev_harness_command | default('', true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
       messages:
         - role: user

@@ -199,10 +199,10 @@ Para rodar ou retomar o batch review avulso sobre todas as stories que estão em
 | --- | --- | --- | --- |
 | `review_mode` | `"per_story"` | `"batch_end"` | `"per_story"` mantém review por worktree; `"batch_end"` pula review nas ondas e executa batch review final. |
 | `defer_tests` | `false` | `true` | Pula `test_command` completo nos worktrees (mantém testes direcionados + lint) e executa a suíte completa ao final. |
-| `dev_harness` | `"agy"` | `"agy"` | Harness de criação, desenvolvimento, fix e orquestração (`agy`, `claude` ou `codex`). |
-| `review_harness` | `"agy"` | `"agy"` | Harness primário do review adversarial (`agy`, `claude` ou `codex`). |
+| `dev_harness` | `"agy"` | `"agy"` | Harness de criação, desenvolvimento, fix e orquestração (`agy`, `claude`, `codex`, wrapper como `claude-b`, ou `<família>:<binário>`). |
+| `review_harness` | `"agy"` | `"agy"` | Harness primário do review adversarial (`agy`, `claude`, `codex`, wrapper como `claude-b`, ou `<família>:<binário>`). |
 | `review_model` | `claude-opus-5-5-high` (AGY) | `"claude-opus-5-5-high"` | Modelo cross-model usado no review primário. |
-| `review_fallback_harness` | `""` | `"claude"` | Fallback automático acionado somente se o reviewer primário falhar (`429`, timeout, erro ou parse incompleto). |
+| `review_fallback_harness` | `""` | `"claude"` | Fallback automático acionado somente se o reviewer primário falhar (`429`, timeout, erro ou parse incompleto). Aceita wrappers (ex.: `claude-b`) e permite failover entre contas distintas da mesma família (ex.: `claude` → `claude-b`). |
 | `review_fallback_model` | default do fallback | `"claude-opus-5"` | Modelo do fallback reviewer. |
 | `batch_review_providers` | `[]` | *(omitido no padrão)* | Alternativa **dual/multi-pool**: distribui lotes em round-robin entre pools paralelos com cross-fallback (ex.: `["claude", "codex"]`). |
 | `batch_review_max_stories` | `4` | `4` | Máximo de stories por lote de review (agrupadas por épico em lotes balanceados). |

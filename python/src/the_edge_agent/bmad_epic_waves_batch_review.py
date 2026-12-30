@@ -36,13 +36,12 @@ import math
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Sequence
 
 import yaml
 
@@ -51,20 +50,14 @@ from the_edge_agent.bmad_epic_waves_git import (
     is_ancestor,
 )
 from the_edge_agent.bmad_epic_waves_integrate import mark_stories_done
+from the_edge_agent.bmad_harness import (
+    DEFAULT_DEV_MODELS as DEFAULT_FIX_MODELS,
+    DEFAULT_REVIEW_MODELS,
+    SUPPORTED_HARNESS_FAMILIES,
+    resolve_harness,
+)
 
-VALID_HARNESSES = frozenset({"agy", "claude", "codex"})
-
-DEFAULT_REVIEW_MODELS: dict[str, str] = {
-    "agy": "claude-opus-5-5-high",
-    "claude": "claude-opus-5",
-    "codex": "gpt-5.6-sol",
-}
-
-DEFAULT_FIX_MODELS: dict[str, str] = {
-    "agy": "gemini-4-neon-xhigh",
-    "claude": "claude-opus-5",
-    "codex": "gpt-5.6-sol",
-}
+VALID_HARNESSES = SUPPORTED_HARNESS_FAMILIES
 
 DEFAULT_REVIEW_EFFORT: dict[str, str] = {
     "agy": "",
@@ -91,9 +84,23 @@ class ProviderSpec:
     workers: int = 4
     effort: str = ""
     timeout: int = 1800
+    command: str = ""
+    sandbox: str = ""
+
+    def __post_init__(self) -> None:
+        spec = resolve_harness(self.harness, command=self.command, field_name="harness")
+        object.__setattr__(self, "harness", spec.family)
+        object.__setattr__(self, "command", spec.command)
+
+    @property
+    def executable(self) -> str:
+        return self.command or self.harness
+
+    def identity(self) -> tuple[str, str, str]:
+        return (self.harness, self.executable, self.model)
 
     def label(self) -> str:
-        return f"{self.harness}:{self.model}"
+        return f"{self.executable}:{self.model}"
 
 
 @dataclass(frozen=True)
@@ -164,6 +171,7 @@ class BatchReviewConfig:
     providers: list[ProviderSpec] = field(default_factory=list)
     fallback_providers: list[ProviderSpec] = field(default_factory=list)
     fix_harness: str = "agy"
+    fix_command: str = ""
     fix_model: str = ""
     fix_timeout: int = 3600
     max_stories_per_batch: int = 4
@@ -190,38 +198,41 @@ def normalize_provider_spec(
     default_workers: int = 4,
     default_timeout: int = 1800,
 ) -> ProviderSpec:
-    """Normalize a string (``'claude'``) or dict into a validated ``ProviderSpec``."""
+    """Normalize a string (``'claude'``, ``'claude-b'``, ``'claude:/path/bin'``) or dict into a validated ``ProviderSpec``."""
     if isinstance(raw, ProviderSpec):
         return raw
     if isinstance(raw, str):
-        harness = raw.strip().lower()
-        if harness not in VALID_HARNESSES:
-            raise ValueError(
-                f"batch review harness inválido: {raw!r}; use 'agy', 'claude' ou 'codex'"
-            )
+        spec = resolve_harness(raw, field_name="batch review harness")
         return ProviderSpec(
-            harness=harness,
-            model=DEFAULT_REVIEW_MODELS[harness],
+            harness=spec.family,
+            command=spec.command,
+            model=DEFAULT_REVIEW_MODELS[spec.family],
             workers=max(1, int(default_workers)),
-            effort=DEFAULT_REVIEW_EFFORT[harness],
+            effort=DEFAULT_REVIEW_EFFORT[spec.family],
             timeout=max(60, int(default_timeout)),
         )
     if isinstance(raw, dict):
-        harness = str(raw.get("harness") or "").strip().lower()
-        if harness not in VALID_HARNESSES:
+        raw_h = str(raw.get("harness") or "").strip()
+        raw_cmd = str(raw.get("command") or "").strip()
+        if not raw_h and not raw_cmd:
             raise ValueError(
-                f"batch review harness inválido: {harness!r}; use 'agy', 'claude' ou 'codex'"
+                f"batch review harness inválido: {raw_h!r}; use 'agy', 'claude', 'codex', "
+                "um wrapper com esse prefixo (ex.: 'claude-b') ou '<família>:<binário>'"
             )
-        model = str(raw.get("model") or DEFAULT_REVIEW_MODELS[harness]).strip()
+        spec = resolve_harness(raw_h, command=raw_cmd, field_name="batch review harness")
+        model = str(raw.get("model") or DEFAULT_REVIEW_MODELS[spec.family]).strip()
         workers = max(1, int(raw.get("workers", default_workers)))
-        effort = str(raw.get("effort", DEFAULT_REVIEW_EFFORT[harness]) or "").strip()
+        effort = str(raw.get("effort", DEFAULT_REVIEW_EFFORT[spec.family]) or "").strip()
         timeout = max(60, int(raw.get("timeout", default_timeout)))
+        sandbox = str(raw.get("sandbox") or "").strip()
         return ProviderSpec(
-            harness=harness,
+            harness=spec.family,
+            command=spec.command,
             model=model,
             workers=workers,
             effort=effort,
             timeout=timeout,
+            sandbox=sandbox,
         )
     raise ValueError(f"Provider inválido para batch_review: {raw!r}")
 
@@ -230,9 +241,11 @@ def resolve_review_providers(
     *,
     review_harness: str = "agy",
     review_model: str = "",
+    review_harness_command: str = "",
     batch_review_providers: Sequence[str | dict | ProviderSpec] | None = None,
     review_fallback_harness: str = "",
     review_fallback_model: str = "",
+    review_fallback_command: str = "",
     max_parallel: int = 4,
     timeout: int = 1800,
 ) -> tuple[list[ProviderSpec], list[ProviderSpec]]:
@@ -252,38 +265,44 @@ def resolve_review_providers(
                 )
             )
     else:
-        primary_h = str(review_harness or "agy").strip().lower()
-        if primary_h not in VALID_HARNESSES:
-            raise ValueError(
-                f"review_harness inválido: {primary_h!r}; use 'agy', 'claude' ou 'codex'"
-            )
-        primary_m = str(review_model or DEFAULT_REVIEW_MODELS[primary_h]).strip()
+        primary_spec = resolve_harness(
+            review_harness,
+            command=review_harness_command,
+            default_family="agy",
+            field_name="review_harness",
+        )
+        primary_m = str(review_model or DEFAULT_REVIEW_MODELS[primary_spec.family]).strip()
         pools.append(
             ProviderSpec(
-                harness=primary_h,
+                harness=primary_spec.family,
+                command=primary_spec.command,
                 model=primary_m,
                 workers=max(1, int(max_parallel)),
-                effort=DEFAULT_REVIEW_EFFORT[primary_h],
+                effort=DEFAULT_REVIEW_EFFORT[primary_spec.family],
                 timeout=max(60, int(timeout)),
             )
         )
 
     fallbacks: list[ProviderSpec] = []
-    fb_h = str(review_fallback_harness or "").strip().lower()
-    if fb_h:
-        if fb_h not in VALID_HARNESSES:
-            raise ValueError(
-                f"review_fallback_harness inválido: {fb_h!r}; use 'agy', 'claude' ou 'codex'"
-            )
-        fb_m = str(review_fallback_model or DEFAULT_REVIEW_MODELS[fb_h]).strip()
+    fb_raw = str(review_fallback_harness or "").strip()
+    fb_cmd = str(review_fallback_command or "").strip()
+    if fb_raw or fb_cmd:
+        fb_hspec = resolve_harness(
+            fb_raw,
+            command=fb_cmd,
+            default_family="agy",
+            field_name="review_fallback_harness",
+        )
+        fb_m = str(review_fallback_model or DEFAULT_REVIEW_MODELS[fb_hspec.family]).strip()
         fb_spec = ProviderSpec(
-            harness=fb_h,
+            harness=fb_hspec.family,
+            command=fb_hspec.command,
             model=fb_m,
             workers=max(1, int(max_parallel)),
-            effort=DEFAULT_REVIEW_EFFORT[fb_h],
+            effort=DEFAULT_REVIEW_EFFORT[fb_hspec.family],
             timeout=max(60, int(timeout)),
         )
-        if not any(p.harness == fb_spec.harness and p.model == fb_spec.model for p in pools):
+        if not any(p.identity() == fb_spec.identity() for p in pools):
             fallbacks.append(fb_spec)
 
     return pools, fallbacks
@@ -918,10 +937,11 @@ def parse_batch_review_report(
 
 
 def build_review_command(spec: ProviderSpec, codex_out_path: Path | None = None) -> list[str]:
-    """Construct a read-only CLI command for ``agy``, ``claude``, or ``codex``."""
+    """Construct a read-only CLI command for ``agy``, ``claude``, or ``codex`` (or any wrapper)."""
+    exe = os.path.expanduser(spec.executable)
     if spec.harness == "claude":
         cmd = [
-            "claude",
+            exe,
             "-p",
             "--model",
             spec.model,
@@ -939,14 +959,13 @@ def build_review_command(spec: ProviderSpec, codex_out_path: Path | None = None)
         return cmd
 
     if spec.harness == "codex":
-        cmd = [
-            "codex",
-            "exec",
-            "-s",
-            "read-only",
-            "-c",
-            f"model={spec.model}",
-        ]
+        sandbox = (
+            spec.sandbox or os.environ.get("TEA_CODEX_REVIEW_SANDBOX", "") or "read-only"
+        ).strip()
+        cmd = [exe, "exec"]
+        if sandbox.lower() not in ("none", "default", "config"):
+            cmd.extend(["-s", sandbox])
+        cmd.extend(["-c", f"model={spec.model}"])
         if spec.effort:
             cmd.extend(["-c", f"model_reasoning_effort={spec.effort}"])
         if codex_out_path is not None:
@@ -956,7 +975,7 @@ def build_review_command(spec: ProviderSpec, codex_out_path: Path | None = None)
 
     if spec.harness == "agy":
         cmd = [
-            "agy",
+            exe,
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
             "--input-format",
@@ -973,17 +992,22 @@ def build_review_command(spec: ProviderSpec, codex_out_path: Path | None = None)
     raise ValueError(f"Unsupported review harness: {spec.harness!r}")
 
 
-def build_fix_command(harness: str, model: str, effort: str = "") -> list[str]:
+def build_fix_command(
+    harness: str,
+    model: str,
+    effort: str = "",
+    command: str = "",
+) -> list[str]:
     """Construct a write-capable CLI command for the consolidated fix agent."""
-    h = harness.strip().lower()
-    if h not in VALID_HARNESSES:
-        raise ValueError(f"Unsupported fix harness: {harness!r}")
+    spec = resolve_harness(harness, command=command, field_name="fix_harness")
+    h = spec.family
+    exe = os.path.expanduser(spec.command)
     m = model.strip() or DEFAULT_FIX_MODELS[h]
     eff = effort.strip() or DEFAULT_FIX_EFFORT[h]
 
     if h == "agy":
         cmd = [
-            "agy",
+            exe,
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
             "--input-format",
@@ -999,7 +1023,7 @@ def build_fix_command(harness: str, model: str, effort: str = "") -> list[str]:
 
     if h == "claude":
         cmd = [
-            "claude",
+            exe,
             "-p",
             "--model",
             m,
@@ -1014,7 +1038,7 @@ def build_fix_command(harness: str, model: str, effort: str = "") -> list[str]:
 
     # codex
     cmd = [
-        "codex",
+        exe,
         "--yolo",
         "exec",
         "-c",
@@ -1065,8 +1089,9 @@ def default_fix_runner(
     prompt: str,
     repo_path: Path,
     timeout: int,
+    command: str = "",
 ) -> tuple[int, str, str]:
-    cmd = build_fix_command(harness, model)
+    cmd = build_fix_command(harness, model, command=command)
     proc = subprocess.run(
         cmd,
         input=prompt,
@@ -1101,7 +1126,7 @@ def _provider_attempt_order(
         for i in range(len(pools)):
             ordered.append(pools[(start + i) % len(pools)])
     for fb in fallbacks:
-        if not any(p.harness == fb.harness and p.model == fb.model for p in ordered):
+        if not any(p.identity() == fb.identity() for p in ordered):
             ordered.append(fb)
     return ordered
 
@@ -1214,14 +1239,14 @@ def run_review_round(
                 parsed = parse_batch_review_report(
                     stdout,
                     batch,
-                    provider=spec.harness,
+                    provider=spec.executable,
                     model=spec.model,
                     round_num=round_num,
                 )
                 last_parsed = parsed
                 if rc == 0 and parsed.table_found and not parsed.missing_keys:
                     header = (
-                        f"<!-- reviewed_by={spec.harness} model={spec.model} "
+                        f"<!-- reviewed_by={spec.executable} model={spec.model} "
                         f"head={head_sha} round={round_num} -->\n"
                     )
                     out_md.write_text(header + stdout + "\n", encoding="utf-8")
@@ -1230,7 +1255,7 @@ def run_review_round(
                         {
                             "batch": batch.batch_id,
                             "status": "ok",
-                            "provider": spec.harness,
+                            "provider": spec.executable,
                             "model": spec.model,
                             "attempt": attempt,
                             "duration_s": round(time.monotonic() - t0, 1),
@@ -1240,7 +1265,8 @@ def run_review_round(
                         parsed,
                     )
                 if stdout:
-                    (round_dir / f"{batch.batch_id}.{spec.harness}.attempt{attempt}.out").write_text(
+                    prov_tag = re.sub(r"[^A-Za-z0-9._-]+", "-", spec.executable)
+                    (round_dir / f"{batch.batch_id}.{prov_tag}.attempt{attempt}.out").write_text(
                         stdout + "\n", encoding="utf-8"
                     )
                 err_logs.append(
@@ -1694,20 +1720,36 @@ def execute_batch_review(
         (round_dir / "fix.prompt.txt").write_text(fix_prompt, encoding="utf-8")
 
         pre_fix_snap = snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes)
-        fix_model = config.fix_model or DEFAULT_FIX_MODELS[config.fix_harness]
+        fix_spec = resolve_harness(
+            config.fix_harness,
+            command=config.fix_command,
+            default_family="agy",
+            field_name="fix_harness",
+        )
+        fix_model = config.fix_model or DEFAULT_FIX_MODELS[fix_spec.family]
+        fix_harness_arg = (
+            f"{fix_spec.family}:{fix_spec.command}"
+            if config.fix_command and fix_spec.command != fix_spec.family
+            else fix_spec.raw
+        )
         print(
-            f"batch_review: Round {round_num} -> running fix agent ({config.fix_harness}:{fix_model}) "
+            f"batch_review: Round {round_num} -> running fix agent ({fix_spec.command}:{fix_model}) "
             f"for {len(changes_keys)} stories ({len(actionable_findings)} findings)...",
             flush=True,
         )
         try:
             if fix_runner is not None:
                 f_rc, f_stdout, f_stderr = fix_runner(
-                    config.fix_harness, fix_model, fix_prompt, repo_path, config.fix_timeout
+                    fix_harness_arg, fix_model, fix_prompt, repo_path, config.fix_timeout
                 )
             else:
                 f_rc, f_stdout, f_stderr = default_fix_runner(
-                    config.fix_harness, fix_model, fix_prompt, repo_path, config.fix_timeout
+                    fix_spec.family,
+                    fix_model,
+                    fix_prompt,
+                    repo_path,
+                    config.fix_timeout,
+                    command=fix_spec.command,
                 )
         except subprocess.TimeoutExpired:
             halt_reason = f"fix agent timed out after {config.fix_timeout}s in round {round_num}"
@@ -1894,12 +1936,15 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", default="main")
     p.add_argument("--base-head", default="")
     p.add_argument("--output-dir", default="")
-    p.add_argument("--providers", default="", help="Comma-separated pool harnesses, e.g. 'claude,codex'")
+    p.add_argument("--providers", default="", help="Comma-separated pool harnesses, e.g. 'claude,claude-b,codex'")
     p.add_argument("--review-harness", default="agy")
+    p.add_argument("--review-harness-command", default="")
     p.add_argument("--review-model", default="")
     p.add_argument("--fallback-harness", default="")
+    p.add_argument("--fallback-harness-command", default="")
     p.add_argument("--fallback-model", default="")
     p.add_argument("--fix-harness", default="agy")
+    p.add_argument("--fix-harness-command", default="")
     p.add_argument("--fix-model", default="")
     p.add_argument("--max-stories", type=int, default=4)
     p.add_argument("--max-parallel", type=int, default=4)
@@ -1932,9 +1977,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     pools, fallbacks = resolve_review_providers(
         review_harness=args.review_harness,
         review_model=args.review_model,
+        review_harness_command=args.review_harness_command,
         batch_review_providers=raw_providers,
         review_fallback_harness=args.fallback_harness,
         review_fallback_model=args.fallback_model,
+        review_fallback_command=args.fallback_harness_command,
         max_parallel=args.max_parallel,
     )
 
@@ -1949,6 +1996,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         providers=pools,
         fallback_providers=fallbacks,
         fix_harness=args.fix_harness,
+        fix_command=args.fix_harness_command,
         fix_model=args.fix_model,
         max_stories_per_batch=args.max_stories,
         max_parallel=args.max_parallel,

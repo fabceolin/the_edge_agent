@@ -368,6 +368,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         messages: list,
         timeout: Optional[int] = None,
         model: Optional[str] = None,
+        shell_command: Optional[str] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         """
@@ -379,6 +380,9 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
             timeout: Override timeout in seconds (uses provider default if None)
             model: Optional model name used to replace the ``{model}`` argument
                 placeholder in the shell provider configuration.
+            shell_command: Optional executable/wrapper override (e.g., 'claude-b'
+                or '/path/to/wrapper') that replaces the configured ``command``
+                while keeping the provider's flags and protocol settings.
             **kwargs: Additional parameters (ignored for shell provider)
 
         Returns:
@@ -406,7 +410,12 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         config = shell_providers[shell_provider]
 
         # Build command
-        command = _expand_env_vars(config.get("command", shell_provider))
+        raw_command = (
+            shell_command.strip()
+            if isinstance(shell_command, str) and shell_command.strip()
+            else config.get("command", shell_provider)
+        )
+        command = os.path.expanduser(_expand_env_vars(raw_command))
         args = config.get("args", [])
         # Expand env vars in args
         args = [_expand_env_vars(a) if isinstance(a, str) else a for a in args]
@@ -716,6 +725,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         messages: list,
         timeout: Optional[int] = None,
         model: Optional[str] = None,
+        shell_command: Optional[str] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         """
@@ -727,6 +737,8 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
             timeout: Override timeout in seconds
             model: Optional model name used to replace the ``{model}`` argument
                 placeholder in the shell provider configuration.
+            shell_command: Optional executable/wrapper override (e.g., 'claude-b')
+                that replaces the configured ``command`` while keeping provider args.
             **kwargs: Additional parameters (ignored for shell provider)
 
         Returns:
@@ -754,7 +766,12 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         config = shell_providers[shell_provider]
 
         # Build command
-        command = _expand_env_vars(config.get("command", shell_provider))
+        raw_command = (
+            shell_command.strip()
+            if isinstance(shell_command, str) and shell_command.strip()
+            else config.get("command", shell_provider)
+        )
+        command = os.path.expanduser(_expand_env_vars(raw_command))
         args = config.get("args", [])
         args = [_expand_env_vars(a) if isinstance(a, str) else a for a in args]
         provider_timeout = (
@@ -1006,6 +1023,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         deployment=None,  # Azure deployment name (Rust parity)
         timeout=300,
         shell_provider=None,
+        shell_command=None,
         **kwargs,
     ):
         """
@@ -1144,6 +1162,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                 messages=messages,
                 timeout=timeout,
                 model=model,
+                shell_command=shell_command,
                 **kwargs,
             )
             # Mirror what the LiteLLM/OpenAI/local branches do: hand the
@@ -1684,6 +1703,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         deployment=None,  # Azure deployment name (Rust parity)
         timeout=300,
         shell_provider=None,
+        shell_command=None,
         **kwargs,
     ):
         """
@@ -1781,6 +1801,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     messages=messages,
                     timeout=timeout,
                     model=model,
+                    shell_command=shell_command,
                     **kwargs,
                 )
 
