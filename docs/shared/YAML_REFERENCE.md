@@ -1,6 +1,6 @@
 # YAML Agent Reference
 
-Version: 0.10.0
+Version: 0.10.1
 
 Complete reference for declarative agent configuration in The Edge Agent using YAML files.
 
