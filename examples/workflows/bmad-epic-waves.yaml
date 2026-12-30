@@ -288,7 +288,8 @@ settings:
         - "{model}"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     codex:
       command: codex
       args:
@@ -301,7 +302,8 @@ settings:
         - "-"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
     claude:
       command: claude
       args:
@@ -317,7 +319,8 @@ settings:
         - "1M"
       stdin_mode: pipe
       verbose: true
-      timeout: 108000
+      timeout: 7200
+      idle_timeout: 1800
   # NOTA: execution.run / settings.execution NÃO existem como action no tea 0.9.108
   # (ExecutionOrchestrator existe como lib mas não está wired ao `tea run`). As ondas
   # rodam via DOT nativo: build_waves gera um .dot, run_waves chama `tea run --from-dot`.
@@ -560,6 +563,7 @@ nodes:
       shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
       model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 1800
+      idle_timeout: 900
       messages:
         - role: user
           content: |
@@ -745,6 +749,7 @@ nodes:
       shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
       model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
+      idle_timeout: 1200
       messages:
         - role: user
           content: |
@@ -2054,6 +2059,7 @@ nodes:
       shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
       model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
+      idle_timeout: 1200
       messages:
         - role: user
           content: |
@@ -2076,7 +2082,7 @@ nodes:
             4. Se resolveu TODOS os arquivos do key: `git add <arquivos>` (nominais, NUNCA `git add -A`/`.`) e `git commit --no-edit` (completa o merge em andamento — NÃO use `git merge`, que dá erro fatal quando já há um MERGE_HEAD).
             5. Reporte `<key>: RESOLVED` ou `<key>: FAILED` (uma linha por key, no final).
 
-            Restrições: NÃO rode testes, NÃO edite `{{ state.sprint_status_path }}`, NÃO toque arquivos fora da lista de conflitantes de cada key, NUNCA `git add -A`/`.`/`--all`.
+            Restrições: NÃO rode testes, NÃO edite `{{ state.sprint_status_path }}`, NÃO toque arquivos fora da lista de conflitantes de cada key, NUNCA `git add -A`/`.`/`--all`. Antes de encerrar, encerre qualquer background task ativa (`manage_task(action="list")` / `kill`).
 
             Imprima ao final `RESOLUTION_DONE`.
     output: resolution_output
@@ -2511,6 +2517,7 @@ nodes:
       shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
       model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
+      idle_timeout: 1200
       messages:
         - role: user
           content: |

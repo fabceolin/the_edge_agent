@@ -910,5 +910,268 @@ class TestExistingProvidersUnchanged(unittest.TestCase):
             assert result["content"] == "Ollama response"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group isolation tests")
+class TestShellProviderHangAndOrphanGuards(unittest.TestCase):
+    """Real subprocess tests for process-group cleanup, orphan-pipe drain, and idle_timeout."""
+
+    def setUp(self):
+        self.mock_engine = MagicMock()
+        self.mock_engine.shell_providers = {}
+        self.mock_engine.actions_registry = {}
+
+        from the_edge_agent.actions.llm_actions import register_actions
+
+        self.registry = {}
+        register_actions(self.registry, self.mock_engine)
+        self.llm_call = self.registry["llm.call"]
+        self.llm_stream = self.registry["llm.stream"]
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def test_llm_call_drains_and_kills_leaked_grandchild_after_parent_exits(self):
+        """If a CLI exits after spawning a leaked background child holding stdout open,
+        llm.call returns the parent's output promptly and kills the leaked grandchild."""
+        import sys
+        import tempfile
+        import time
+
+        with tempfile.NamedTemporaryFile(mode="w+", delete=False) as pid_file:
+            pid_path = pid_file.name
+
+        script = (
+            "import subprocess, sys\n"
+            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({pid_path!r}, 'w').write(str(child.pid))\n"
+            "print('PARENT_DONE', flush=True)\n"
+        )
+        self.mock_engine.shell_providers = {
+            "leaky_cli": {
+                "command": sys.executable,
+                "args": ["-c", script],
+                "stdin_mode": "pipe",
+                "verbose": True,
+                "timeout": 15,
+                "pipe_drain_grace": 0.2,
+            }
+        }
+        try:
+            t0 = time.monotonic()
+            result = self.llm_call(
+                state={},
+                model="ignored",
+                messages=[{"role": "user", "content": "hi"}],
+                provider="shell",
+                shell_provider="leaky_cli",
+            )
+            elapsed = time.monotonic() - t0
+
+            assert result.get("content") == "PARENT_DONE"
+            assert elapsed < 4.0, f"expected prompt return after parent exit, took {elapsed:.2f}s"
+            grandchild_pid = int(open(pid_path).read().strip())
+            time.sleep(0.1)
+            assert not self._pid_alive(grandchild_pid), (
+                f"leaked grandchild PID {grandchild_pid} survived parent exit"
+            )
+        finally:
+            try:
+                pid_str = open(pid_path).read().strip()
+                if pid_str:
+                    os.kill(int(pid_str), 9)
+            except Exception:
+                pass
+            try:
+                os.unlink(pid_path)
+            except Exception:
+                pass
+
+    def test_llm_call_idle_timeout_kills_hung_parent_and_grandchild(self):
+        """When a headless CLI hangs silently waiting on a leaked child (e.g. hung timer),
+        idle_timeout triggers promptly and terminates the entire process group."""
+        import sys
+        import tempfile
+        import time
+
+        with tempfile.NamedTemporaryFile(mode="w+", delete=False) as pid_file:
+            pid_path = pid_file.name
+
+        script = (
+            "import os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({pid_path!r}, 'w').write(f'{{os.getpid()}},{{child.pid}}')\n"
+            "print('BOOTED', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        self.mock_engine.shell_providers = {
+            "hung_cli": {
+                "command": sys.executable,
+                "args": ["-c", script],
+                "stdin_mode": "pipe",
+                "verbose": True,
+                "timeout": 30,
+                "idle_timeout": 0.4,
+            }
+        }
+        try:
+            t0 = time.monotonic()
+            result = self.llm_call(
+                state={},
+                model="ignored",
+                messages=[{"role": "user", "content": "hi"}],
+                provider="shell",
+                shell_provider="hung_cli",
+            )
+            elapsed = time.monotonic() - t0
+
+            assert result.get("success") is False
+            assert "idle-timed out" in result.get("error", "")
+            assert elapsed < 4.0, f"idle_timeout took too long: {elapsed:.2f}s"
+            parent_pid, child_pid = (int(x) for x in open(pid_path).read().strip().split(","))
+            time.sleep(0.1)
+            assert not self._pid_alive(parent_pid)
+            assert not self._pid_alive(child_pid)
+        finally:
+            try:
+                for p in open(pid_path).read().strip().split(","):
+                    if p:
+                        os.kill(int(p), 9)
+            except Exception:
+                pass
+            try:
+                os.unlink(pid_path)
+            except Exception:
+                pass
+
+    def test_llm_call_total_timeout_kills_grandchild(self):
+        """Total timeout terminates the entire process group, not just the direct child."""
+        import sys
+        import tempfile
+        import time
+
+        with tempfile.NamedTemporaryFile(mode="w+", delete=False) as pid_file:
+            pid_path = pid_file.name
+
+        script = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({pid_path!r}, 'w').write(str(child.pid))\n"
+            "for i in range(100):\n"
+            "    print(f'tick {i}', flush=True)\n"
+            "    time.sleep(0.05)\n"
+        )
+        self.mock_engine.shell_providers = {
+            "chatty_timeout_cli": {
+                "command": sys.executable,
+                "args": ["-c", script],
+                "stdin_mode": "pipe",
+                "verbose": True,
+                "timeout": 0.5,
+            }
+        }
+        try:
+            result = self.llm_call(
+                state={},
+                model="ignored",
+                messages=[{"role": "user", "content": "hi"}],
+                provider="shell",
+                shell_provider="chatty_timeout_cli",
+                timeout=0.5,
+            )
+            assert result.get("success") is False
+            assert "timed out" in result.get("error", "")
+            grandchild_pid = int(open(pid_path).read().strip())
+            time.sleep(0.1)
+            assert not self._pid_alive(grandchild_pid)
+        finally:
+            try:
+                pid_str = open(pid_path).read().strip()
+                if pid_str:
+                    os.kill(int(pid_str), 9)
+            except Exception:
+                pass
+            try:
+                os.unlink(pid_path)
+            except Exception:
+                pass
+
+    def test_llm_stream_idle_timeout_and_orphan_drain(self):
+        """llm.stream enforces idle_timeout and drains/kills leaked grandchildren."""
+        import sys
+        import tempfile
+        import time
+
+        with tempfile.NamedTemporaryFile(mode="w+", delete=False) as pid_file:
+            pid_path = pid_file.name
+
+        script = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({pid_path!r}, 'w').write(str(child.pid))\n"
+            "print('STREAM_BOOT', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        self.mock_engine.shell_providers = {
+            "hung_stream_cli": {
+                "command": sys.executable,
+                "args": ["-c", script],
+                "stdin_mode": "pipe",
+                "verbose": False,
+                "timeout": 30,
+                "idle_timeout": 0.4,
+            }
+        }
+        try:
+            result = self.llm_stream(
+                state={},
+                model="ignored",
+                messages=[{"role": "user", "content": "hi"}],
+                provider="shell",
+                shell_provider="hung_stream_cli",
+            )
+            assert result.get("success") is False
+            assert "idle-timed out" in result.get("error", "")
+            grandchild_pid = int(open(pid_path).read().strip())
+            time.sleep(0.1)
+            assert not self._pid_alive(grandchild_pid)
+        finally:
+            try:
+                pid_str = open(pid_path).read().strip()
+                if pid_str:
+                    os.kill(int(pid_str), 9)
+            except Exception:
+                pass
+            try:
+                os.unlink(pid_path)
+            except Exception:
+                pass
+
+    def test_bmad_workflows_configure_idle_timeout_and_bg_hygiene(self):
+        """bmad-story-cycle.yaml and bmad-epic-waves.yaml drop 30h timeouts, set idle_timeout,
+        and remind agents to clean up background tasks before exiting."""
+        from pathlib import Path
+        import yaml
+
+        repo_root = Path(__file__).resolve().parents[2]
+        for rel in (
+            "examples/workflows/bmad-story-cycle.yaml",
+            "examples/workflows/bmad-epic-waves.yaml",
+        ):
+            raw = (repo_root / rel).read_text(encoding="utf-8")
+            assert "108000" not in raw, f"30h timeout 108000 still present in {rel}"
+            doc = yaml.safe_load(raw)
+            providers = doc["settings"]["shell_providers"]
+            for name, cfg in providers.items():
+                assert cfg.get("timeout", 0) <= 7200, f"{rel}:{name} timeout too large"
+                assert cfg.get("idle_timeout", 0) > 0, f"{rel}:{name} missing idle_timeout"
+            assert "manage_task" in raw, f"{rel} missing background-task cleanup hygiene"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
