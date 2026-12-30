@@ -14,7 +14,7 @@ from packaging.version import Version
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 APPROVED_VERSIONS = {
-    "litellm": Version("1.101.0"),
+    "litellm": Version("1.101.6"),
     "openai": Version("2.30.0"),
 }
 EXPECTED_DECLARATION_COUNTS = {
@@ -84,7 +84,7 @@ def _dependency_pins(relative_path: Path) -> list[tuple[str, Version]]:
     ("declaration", "expected_name"),
     [
         ("OpenAI == 2.30.0", "openai"),
-        ("litellm[proxy]==1.101.0", "litellm"),
+        ("litellm[proxy]==1.101.6", "litellm"),
     ],
 )
 def test_workflow_pin_parser_handles_valid_requirement_variants(
