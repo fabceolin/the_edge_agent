@@ -688,7 +688,17 @@ def test_tea_cli_dry_run_smoke_with_batch_end_and_defer_tests(tmp_path: Path) ->
         "batch_review_max_stories": 4,
         "batch_review_max_rounds": 2,
     }
-    tea_bin = ROOT / ".venv/bin/tea"
+    import shutil
+    import sys
+
+    candidate = Path(sys.executable).with_name(
+        "tea.exe" if sys.platform == "win32" else "tea"
+    )
+    tea_bin = (
+        candidate
+        if candidate.exists()
+        else Path(shutil.which("tea") or (ROOT / ".venv/bin/tea"))
+    )
     proc = subprocess.run(
         [
             str(tea_bin),
