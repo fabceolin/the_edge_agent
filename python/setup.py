@@ -59,7 +59,7 @@ setup(
             "parameterized==0.9.0",
             # Test dependencies for optional features
             "openai==2.30.0",  # For LLM/RAG tests (mocked but module must be importable)
-            "litellm==1.101.0",  # For LiteLLM provider tests (TEA-LLM-003)
+            "litellm==1.101.6",  # For LiteLLM provider tests (TEA-LLM-003)
             "requests==2.33.0",  # For web actions tests
             "RestrictedPython==8.4",  # For code execution tests
             "duckdb==1.2.2",  # Pinned: DuckPGQ extension only available up to v1.2.2
@@ -81,7 +81,7 @@ setup(
         ],
         "llm": ["openai==2.30.0"],
         "litellm": [
-            "litellm==1.101.0",
+            "litellm==1.101.6",
             "openai==2.30.0",
         ],  # TEA-LLM-003: LiteLLM multi-provider support
         "web": ["requests==2.33.0"],
@@ -156,7 +156,7 @@ setup(
         ],
         "all": [
             "openai==2.30.0",
-            "litellm==1.101.0",  # TEA-LLM-003: LiteLLM multi-provider support
+            "litellm==1.101.6",  # TEA-LLM-003: LiteLLM multi-provider support
             "numpy==2.3.5",
             "chromadb==1.5.9",
             "requests==2.33.0",
