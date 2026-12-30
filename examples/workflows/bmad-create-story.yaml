@@ -30,6 +30,8 @@ state_schema:
   user_name: str
   dev_model: str
   dev_harness: str
+  dev_harness_family: str
+  dev_harness_command: str
   create_output: str
   created: bool
   story_path: str
@@ -69,13 +71,31 @@ settings:
       timeout: 108000
 
 nodes:
+  - name: init_harness
+    description: Resolve dev_harness (família + executável) antes de chamar o agente
+    run: |
+      from the_edge_agent.bmad_harness import DEFAULT_DEV_MODELS, resolve_harness
+      spec = resolve_harness(
+          state.get("dev_harness"),
+          command=state.get("dev_harness_command") or "",
+          default_family="agy",
+          field_name="dev_harness",
+      )
+      return {
+          "dev_harness": spec.raw,
+          "dev_harness_family": spec.family,
+          "dev_harness_command": spec.command,
+          "dev_model": state.get("dev_model") or DEFAULT_DEV_MODELS[spec.family],
+      }
+
   - name: create_story
     description: Cria o arquivo de story (key explícita, sem auto-discovery, sem tocar sprint-status)
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      shell_provider: "{{ state.dev_harness_family or ('claude' if (state.dev_harness or '').lower().startswith('claude') else ('codex' if (state.dev_harness or '').lower().startswith('codex') else 'agy')) }}"
+      shell_command: "{{ state.dev_harness_command | default('', true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       timeout: 108000
       messages:
         - role: user
@@ -150,6 +170,8 @@ nodes:
 
 edges:
   - from: __start__
+    to: init_harness
+  - from: init_harness
     to: create_story
   - from: create_story
     to: check_created

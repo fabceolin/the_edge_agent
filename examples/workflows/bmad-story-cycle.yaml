@@ -49,8 +49,10 @@ description: |
     receipts_dir (str, opcional): diretório FORA da worktree para gravar o recibo JSON do desfecho da story,
     dev_provider (str, default "agy"), fix_provider (str, opcional; default dev_provider),
     frontier_provider (str, opcional; default dev_provider),
-    dev_harness (str, default "agy", supported: "agy", "claude", or "codex"),
-    review_harness (str, default "agy", supported: "agy", "claude", or "codex"),
+    dev_harness (str, default "agy", supports "agy", "claude", "codex", wrappers like "claude-b", or "<family>:<command>"),
+    dev_harness_command (str, optional executable override),
+    review_harness (str, default "agy", supports "agy", "claude", "codex", wrappers like "claude-b", or "<family>:<command>"),
+    review_harness_command (str, optional executable override),
     review_provider (str, optional override; default is derived from review_harness),
     finish_provider (str, default derived from dev_harness, e.g. "agy_finish"),
     story_tier (str, complexidade), story_route (str, rota efetiva após riscos),
@@ -74,8 +76,12 @@ state_schema:
   target_branch: str
   dev_model: str
   dev_harness: str
+  dev_harness_family: str
+  dev_harness_command: str
   review_model: str
   review_harness: str
+  review_harness_family: str
+  review_harness_command: str
   create_if_missing: bool
   max_review_cycles: int
   review_handoff: str
@@ -460,9 +466,31 @@ nodes:
           print(f"Review: {cycles} ciclo(s) e handoff={handoff} — o que não fechar sai como manual_review (status 'review', não 'done').")
       else:
           print(f"Review: até {cycles} ciclo(s), handoff=block (sem APPROVED não commita).")
+      from the_edge_agent.bmad_harness import resolve_harness
       from the_edge_agent.bmad_story_commit_evidence import freeze_story_base
-      return {"max_review_cycles": cycles, "review_handoff": handoff,
-              **freeze_story_base(state)}
+      dev_spec = resolve_harness(
+          state.get("dev_harness"),
+          command=state.get("dev_harness_command") or "",
+          default_family="agy",
+          field_name="dev_harness",
+      )
+      review_spec = resolve_harness(
+          state.get("review_harness"),
+          command=state.get("review_harness_command") or "",
+          default_family="agy",
+          field_name="review_harness",
+      )
+      return {
+          "max_review_cycles": cycles,
+          "review_handoff": handoff,
+          "dev_harness": dev_spec.raw,
+          "dev_harness_family": dev_spec.family,
+          "dev_harness_command": dev_spec.command,
+          "review_harness": review_spec.raw,
+          "review_harness_family": review_spec.family,
+          "review_harness_command": review_spec.command,
+          **freeze_story_base(state),
+      }
     goto: ensure_story_file
 
   # ============================================================================
@@ -506,8 +534,9 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ 'claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy') }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      shell_provider: "{{ state.dev_harness_family or ('claude' if (state.dev_harness or '').lower().startswith('claude') else ('codex' if (state.dev_harness or '').lower().startswith('codex') else 'agy')) }}"
+      shell_command: "{{ state.dev_harness_command | default('', true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
       idle_timeout: 900
       messages:
@@ -560,8 +589,9 @@ nodes:
     with:
       provider: shell
       # Rota efetiva escolhida pelo epic-waves. Vazio = fallback conservador do harness.
-      shell_provider: "{{ state.dev_provider | default('claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy'), true) }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      shell_provider: "{{ state.dev_provider | default(state.dev_harness_family or ('claude' if (state.dev_harness or '').lower().startswith('claude') else ('codex' if (state.dev_harness or '').lower().startswith('codex') else 'agy')), true) }}"
+      shell_command: "{{ state.dev_harness_command | default('', true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       timeout: 7200
       idle_timeout: 1800
       messages:
@@ -662,8 +692,9 @@ nodes:
       provider: shell
       # Nunca cai de esforço junto com o dev: uma story `trivial` roda o dev em low e
       # continua sendo revisada no topo.
-      shell_provider: "{{ state.review_provider | default('claude_review' if state.review_harness == 'claude' else ('codex_review' if state.review_harness == 'codex' else 'agy_review'), true) }}"
-      model: "{{ state.review_model or ('claude-opus-5' if state.review_harness == 'claude' else ('gpt-5.6-sol' if state.review_harness == 'codex' else 'claude-opus-5-5-high')) }}"
+      shell_provider: "{{ state.review_provider | default('claude_review' if (state.review_harness_family or state.review_harness or '').lower().startswith('claude') else ('codex_review' if (state.review_harness_family or state.review_harness or '').lower().startswith('codex') else 'agy_review'), true) }}"
+      shell_command: "{{ state.review_harness_command | default('', true) }}"
+      model: "{{ state.review_model or ('claude-opus-5' if (state.review_harness_family or state.review_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.review_harness_family or state.review_harness or '').lower().startswith('codex') else 'claude-opus-5-5-high')) }}"
       timeout: 3600
       idle_timeout: 1200
       messages:
@@ -763,8 +794,11 @@ nodes:
       # O primeiro CHANGES_REQUESTED já prova um blind spot da rota inicial: o fix nunca
       # repete no mesmo provider fraco. Findings estruturais ou uma segunda reprovação
       # pulam direto para frontier. Marcador ausente usa PROMOTE (seguro e compatível).
-      _dh = str(state.get("dev_harness") or "agy").strip().lower()
-      _default_provider = _dh if _dh in ("agy", "claude", "codex") else "agy"
+      from the_edge_agent.bmad_harness import resolve_harness
+      _default_provider = (
+          state.get("dev_harness_family")
+          or resolve_harness(state.get("dev_harness"), default_family="agy", field_name="dev_harness").family
+      )
       fix_escalation = "NONE"
       active_fix_provider = state.get("active_fix_provider") or ""
       if review_status == "CHANGES_REQUESTED":
@@ -824,8 +858,9 @@ nodes:
     with:
       provider: shell
       # O primeiro review já promove; finding estrutural ou segunda reprovação usa frontier.
-      shell_provider: "{{ state.active_fix_provider | default('claude' if state.dev_harness == 'claude' else ('codex' if state.dev_harness == 'codex' else 'agy'), true) }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      shell_provider: "{{ state.active_fix_provider | default(state.dev_harness_family or ('claude' if (state.dev_harness or '').lower().startswith('claude') else ('codex' if (state.dev_harness or '').lower().startswith('codex') else 'agy')), true) }}"
+      shell_command: "{{ state.dev_harness_command | default('', true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       timeout: 3600
       idle_timeout: 1200
       messages:
@@ -866,8 +901,9 @@ nodes:
     uses: llm.call
     with:
       provider: shell
-      shell_provider: "{{ state.finish_provider | default('claude_finish' if state.dev_harness == 'claude' else ('codex_finish' if state.dev_harness == 'codex' else 'agy_finish'), true) }}"
-      model: "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+      shell_provider: "{{ state.finish_provider | default('claude_finish' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('codex_finish' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'agy_finish'), true) }}"
+      shell_command: "{{ state.dev_harness_command | default('', true) }}"
+      model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
       timeout: 1800
       idle_timeout: 900
       messages:
@@ -914,8 +950,11 @@ nodes:
           final = "incomplete"
       tier = state.get("story_tier") or "-"
       route = state.get("story_route") or tier
-      _dh = str(state.get("dev_harness") or "agy").strip().lower()
-      _default_dev = _dh if _dh in ("agy", "claude", "codex") else "agy"
+      from the_edge_agent.bmad_harness import resolve_harness
+      _default_dev = (
+          state.get("dev_harness_family")
+          or resolve_harness(state.get("dev_harness"), default_family="agy", field_name="dev_harness").family
+      )
       print(f"Story {state.get('story_key')}: final_status={final} (review={status}, tier={tier}, route={route}, dev={state.get('dev_provider') or _default_dev}, last_fix={state.get('active_fix_provider') or '-'})")
       if state.get("verification_incomplete"):
           print("⚠️  esta story passou por VERIFICATION_INCOMPLETE — confira no Dev Agent Record se a verificação foi concluída depois.")

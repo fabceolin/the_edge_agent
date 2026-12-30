@@ -563,27 +563,38 @@ def test_omitted_dev_model_resolves_for_every_epic_wave_llm_call() -> None:
 
     spec = yaml.safe_load((WORKFLOWS / "bmad-epic-waves.yaml").read_text())
     expected = (
-        "{{ state.dev_model or ('claude-opus-5' if state.dev_harness == 'claude' "
-        "else ('gpt-5.6-sol' if state.dev_harness == 'codex' else 'gemini-4-neon-xhigh')) }}"
+        "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') "
+        "else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
     )
     llm_models = [
         node["with"]["model"]
         for node in spec["nodes"]
         if node.get("uses") == "llm.call"
     ]
+    llm_commands = [
+        node["with"].get("shell_command")
+        for node in spec["nodes"]
+        if node.get("uses") == "llm.call"
+    ]
 
     assert llm_models
     assert set(llm_models) == {expected}
+    assert set(llm_commands) == {"{{ state.dev_harness_command | default('', true) }}"}
     prep = next(node for node in spec["nodes"] if node["name"] == "prep_create")
     assert prep["input"]["dev_model"] == expected
     assert prep["input"]["dev_harness"] == "{{ state.dev_harness | default('agy', true) }}"
+    assert prep["input"]["dev_harness_command"] == "{{ state.dev_harness_command | default('', true) }}"
 
-    # Verify Jinja resolution for default (agy), claude, codex, and explicit override.
+    # Verify Jinja resolution for default (agy), claude, wrappers (claude-b), custom family:cmd, codex, and explicit override.
     tpl = Template(expected)
     assert tpl.render(state={}) == "gemini-4-neon-xhigh"
     assert tpl.render(state={"dev_harness": "agy"}) == "gemini-4-neon-xhigh"
     assert tpl.render(state={"dev_harness": "claude"}) == "claude-opus-5"
+    assert tpl.render(state={"dev_harness": "claude-b"}) == "claude-opus-5"
+    assert tpl.render(state={"dev_harness": "claude:/opt/bin/acct-b"}) == "claude-opus-5"
+    assert tpl.render(state={"dev_harness": "/opt/bin/custom", "dev_harness_family": "claude"}) == "claude-opus-5"
     assert tpl.render(state={"dev_harness": "codex"}) == "gpt-5.6-sol"
+    assert tpl.render(state={"dev_harness": "codex-work"}) == "gpt-5.6-sol"
     assert tpl.render(state={"dev_harness": "agy", "dev_model": "gemini-4-neon-high"}) == "gemini-4-neon-high"
 
 
