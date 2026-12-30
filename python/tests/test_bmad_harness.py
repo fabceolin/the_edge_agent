@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -382,7 +384,14 @@ def test_tea_cli_dry_run_smoke_with_claude_b_harness(tmp_path: Path) -> None:
     }
     # Pass explicit deps so CLI smoke test stays offline (no real LLM call).
     payload["deps"] = {"99-1-alpha": []}
-    tea_bin = ROOT / ".venv/bin/tea"
+    candidate = Path(sys.executable).with_name(
+        "tea.exe" if sys.platform == "win32" else "tea"
+    )
+    tea_bin = (
+        candidate
+        if candidate.exists()
+        else Path(shutil.which("tea") or (ROOT / ".venv/bin/tea"))
+    )
     proc = subprocess.run(
         [
             str(tea_bin),
