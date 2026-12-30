@@ -186,4 +186,4 @@ __all__ = [
     # Version
     "__version__",
 ]
-__version__ = "0.10.0"
+__version__ = "0.10.1"
