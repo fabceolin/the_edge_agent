@@ -64,7 +64,7 @@ setup(
             "RestrictedPython==8.1",  # For code execution tests
             "duckdb==1.2.2",  # Pinned: DuckPGQ extension only available up to v1.2.2
             "opik==1.9.57",  # For observability tests
-            "pygraphviz==1.13",  # For graph visualization tests (requires libgraphviz-dev)
+            "pygraphviz==2.0.4",  # Graph visualization tests (Graphviz 13+ compatible)
             "pycozo[embedded]==0.7.6",  # For graph memory tests (CozoDB backend)
             "pandas==3.0.1",  # Required by pycozo
             "lupa==2.6",  # For Lua runtime tests
