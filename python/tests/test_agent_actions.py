@@ -1234,6 +1234,30 @@ class TestAgentCoordinate:
 class TestCrewAIDelegate:
     """Tests for agent.crewai_delegate action (AC9)."""
 
+    @pytest.fixture(autouse=True)
+    def crewai_not_installed(self, monkeypatch):
+        """Make `import crewai` fail, whether or not the package is present."""
+        monkeypatch.setitem(sys.modules, "crewai", None)
+
+    def test_crewai_backend_runs_when_installed(self, engine_with_agents, monkeypatch):
+        """The Task gets every field that CrewAI requires."""
+        crewai = MagicMock()
+        crewai.Crew.return_value.kickoff.return_value = "crew result"
+        monkeypatch.setitem(sys.modules, "crewai", crewai)
+
+        result = engine_with_agents.actions_registry["agent.crewai_delegate"](
+            state={},
+            agents=["researcher", "analyst"],
+            task="Test task",
+            backend="crewai",
+            fallback_to_native=False,
+        )
+
+        assert result["success"] is True
+        assert result["backend_used"] == "crewai"
+        assert crewai.Task.call_args.kwargs["description"] == "Test task"
+        assert crewai.Task.call_args.kwargs["expected_output"]
+
     def test_crewai_fallback_to_sequential(self, engine_with_agents):
         """Test fallback to native sequential when CrewAI not available."""
 

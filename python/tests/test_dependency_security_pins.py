@@ -14,8 +14,8 @@ from packaging.version import Version
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 APPROVED_VERSIONS = {
-    "litellm": Version("1.84.0"),
-    "openai": Version("2.20.0"),
+    "litellm": Version("1.95.0"),
+    "openai": Version("2.30.0"),
 }
 EXPECTED_DECLARATION_COUNTS = {
     Path("python/setup.py"): Counter({"openai": 6, "litellm": 3}),
@@ -83,8 +83,8 @@ def _dependency_pins(relative_path: Path) -> list[tuple[str, Version]]:
 @pytest.mark.parametrize(
     ("declaration", "expected_name"),
     [
-        ("OpenAI == 2.20.0", "openai"),
-        ("litellm[proxy]==1.84.0", "litellm"),
+        ("OpenAI == 2.30.0", "openai"),
+        ("litellm[proxy]==1.95.0", "litellm"),
     ],
 )
 def test_workflow_pin_parser_handles_valid_requirement_variants(

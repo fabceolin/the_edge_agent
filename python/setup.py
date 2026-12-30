@@ -33,13 +33,13 @@ setup(
         "jinja2==3.1.6",  # TEA-YAML-001: Template engine for declarative workflows
         "jmespath==1.0.1",
         "jsonschema==4.25.1",
-        "fsspec==2026.2.0",
+        "fsspec==2026.6.0",
         "typer==0.20.0",  # TEA-CLI-004: CLI subcommand support
         "phart==1.1.4",  # TEA-CLI-006: ASCII graph rendering for --show-graph
-        "python-dotenv==1.2.1",  # TEA-KIROKU-005: Load .env files for API keys
+        "python-dotenv==1.2.2",  # TEA-KIROKU-005: Load .env files for API keys
         "pydantic==2.12.4",  # TEA-BUILTIN-015: Required for session, error_handling, http settings
         "pydot==4.0.1",  # TEA-TOOLS-001: DOT/Graphviz parsing for tea from dot
-        "requests==2.32.5",  # TEA-RALPHY-001.3: Required by github_actions, web_actions, core_actions
+        "requests==2.33.0",  # TEA-RALPHY-001.3: Required by github_actions, web_actions, core_actions
     ],
     entry_points={
         "console_scripts": [
@@ -52,16 +52,16 @@ setup(
     },
     extras_require={
         "dev": [
-            "pytest==9.0.1",
+            "pytest==9.0.3",
             "pytest-asyncio==1.3.0",  # For async test support (requires pytest<10)
             "coverage==7.12.0",
             "hypothesis==6.148.7",
             "parameterized==0.9.0",
             # Test dependencies for optional features
-            "openai==2.20.0",  # For LLM/RAG tests (mocked but module must be importable)
-            "litellm==1.84.0",  # For LiteLLM provider tests (TEA-LLM-003)
-            "requests==2.32.5",  # For web actions tests
-            "RestrictedPython==8.1",  # For code execution tests
+            "openai==2.30.0",  # For LLM/RAG tests (mocked but module must be importable)
+            "litellm==1.95.0",  # For LiteLLM provider tests (TEA-LLM-003)
+            "requests==2.33.0",  # For web actions tests
+            "RestrictedPython==8.4",  # For code execution tests
             "duckdb==1.2.2",  # Pinned: DuckPGQ extension only available up to v1.2.2
             "opik==1.9.57",  # For observability tests
             "pygraphviz==2.0.4",  # Graph visualization tests (Graphviz 13+ compatible)
@@ -69,27 +69,27 @@ setup(
             "pandas==3.0.1",  # Required by pycozo
             "lupa==2.6",  # For Lua runtime tests
             "janus-swi==1.5.2",  # For Prolog runtime tests (requires SWI-Prolog 9.1+)
-            "nltk==3.9.4",  # For text_actions tests (sentence tokenization)
+            "nltk==3.10.4",  # For text_actions tests (sentence tokenization)
         ],
-        "rag": ["openai==2.20.0", "numpy==2.3.5"],
-        "rag-chroma": ["openai==2.20.0", "numpy==2.3.5", "chromadb==1.1.1"],
+        "rag": ["openai==2.30.0", "numpy==2.3.5"],
+        "rag-chroma": ["openai==2.30.0", "numpy==2.3.5", "chromadb==1.5.9"],
         "search": [
             "model2vec>=0.3.0",  # TEA-BUILTIN-002.4: Local embeddings (no installed version available)
             "lancedb==0.25.3",  # TEA-BUILTIN-002.5: Persistent vector store
-            "pyarrow==22.0.0",  # Required by lancedb
+            "pyarrow==23.0.1",  # Required by lancedb
             "numpy==2.3.5",
         ],
-        "llm": ["openai==2.20.0"],
+        "llm": ["openai==2.30.0"],
         "litellm": [
-            "litellm==1.84.0",
-            "openai==2.20.0",
+            "litellm==1.95.0",
+            "openai==2.30.0",
         ],  # TEA-LLM-003: LiteLLM multi-provider support
-        "web": ["requests==2.32.5"],
+        "web": ["requests==2.33.0"],
         "web-ai-scrape": [
             "scrapegraph-py==1.46.0",
             "pydantic==2.12.4",
         ],  # TEA-BUILTIN-008.4: ScrapeGraphAI
-        "code": ["RestrictedPython==8.1"],
+        "code": ["RestrictedPython==8.4"],
         "graph": [
             "pycozo[embedded]==0.7.6",
             "pandas==3.0.1",
@@ -99,14 +99,14 @@ setup(
         # pip install git+https://github.com/Kineviz/bighorn.git
         # Using kuzu as fallback since bighorn is a kuzu fork
         "graph-bighorn": ["kuzu==0.11.3"],
-        "tools-crewai": ["crewai==1.6.1", "crewai-tools==1.6.1"],
-        "tools-mcp": ["mcp==1.23.1"],
-        "tools-langchain": ["langchain==1.1.2", "langchain-community==0.4.1"],
+        "tools-crewai": ["crewai==1.15.29", "crewai-tools==1.15.29"],
+        "tools-mcp": ["mcp==1.30.0"],
+        "tools-langchain": ["langchain==1.3.9", "langchain-community==0.4.1"],
         "tools": [
-            "crewai==1.6.1",
-            "crewai-tools==1.6.1",
-            "mcp==1.23.1",
-            "langchain==1.1.2",
+            "crewai==1.15.29",
+            "crewai-tools==1.15.29",
+            "mcp==1.30.0",
+            "langchain==1.3.9",
             "langchain-community==0.4.1",
         ],
         "lua": ["lupa==2.6"],
@@ -114,10 +114,10 @@ setup(
         # TEA-BUILTIN-005.4: Opik experiment framework
         "opik": ["opik==1.9.57"],
         "experiments": ["opik==1.9.57"],  # Alias for opik
-        "storage-s3": ["s3fs==2026.2.0"],
-        "storage-gcs": ["gcsfs==2026.2.0"],
+        "storage-s3": ["s3fs==2026.6.0"],
+        "storage-gcs": ["gcsfs==2026.6.0"],
         "storage-azure": ["adlfs==2026.2.0"],
-        "storage-all": ["s3fs==2026.2.0", "gcsfs==2026.2.0", "adlfs==2026.2.0"],
+        "storage-all": ["s3fs==2026.6.0", "gcsfs==2026.6.0", "adlfs==2026.2.0"],
         # TEA-LTM-012: PostgreSQL support for SQLAlchemy LTM backend
         "ltm-postgres": ["psycopg2-binary==2.9.11", "sqlalchemy==2.0.44"],
         # TEA-BUILTIN-012.2: Cloud secrets backends
@@ -131,7 +131,7 @@ setup(
             "google-cloud-secret-manager==2.27.0",
         ],
         # TEA-AGENT-001.6: Mem0 Memory Integration
-        "mem0": ["mem0ai==1.0.8"],
+        "mem0": ["mem0ai==2.0.18"],
         # TEA-AGENT-001.7: DSPy Prompt Optimization
         "dspy": ["dspy-ai==3.1.3"],
         # TEA-AGENT-001.8: LlamaIndex RAG Bridge
@@ -143,7 +143,7 @@ setup(
         "textgrad": ["textgrad==0.1.8"],
         # Convenience bundle for all agentic pattern integrations
         "agentic": [
-            "mem0ai==1.0.8",
+            "mem0ai==2.0.18",
             "dspy-ai==3.1.3",
             "llama-index==0.14.19",
             "llama-index-core==0.14.19",
@@ -155,16 +155,16 @@ setup(
             "llama-cpp-python==0.3.21",
         ],
         "all": [
-            "openai==2.20.0",
-            "litellm==1.84.0",  # TEA-LLM-003: LiteLLM multi-provider support
+            "openai==2.30.0",
+            "litellm==1.95.0",  # TEA-LLM-003: LiteLLM multi-provider support
             "numpy==2.3.5",
-            "chromadb==1.1.1",
-            "requests==2.32.5",
-            "RestrictedPython==8.1",
+            "chromadb==1.5.9",
+            "requests==2.33.0",
+            "RestrictedPython==8.4",
             "pycozo[embedded]==0.7.6",
             "pandas==3.0.1",  # required by pycozo
-            "s3fs==2026.2.0",
-            "gcsfs==2026.2.0",
+            "s3fs==2026.6.0",
+            "gcsfs==2026.6.0",
             "adlfs==2026.2.0",
             "lupa==2.6",
             "janus-swi==1.5.2",  # Requires SWI-Prolog 9.1+

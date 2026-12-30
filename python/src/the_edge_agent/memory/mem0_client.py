@@ -242,7 +242,7 @@ class Mem0Client:
             agent_id: Agent scope (overrides default)
 
         Returns:
-            Dictionary of scope parameters
+            Dictionary of Mem0 entity parameters (user_id, run_id, agent_id)
         """
         params = {}
 
@@ -252,8 +252,8 @@ class Mem0Client:
 
         sid = session_id or self.default_session_id
         if sid:
-            # Mem0 uses run_id for session in some versions
-            params["session_id"] = str(sid)
+            # Mem0 names the session scope "run_id"
+            params["run_id"] = str(sid)
 
         aid = agent_id or self.default_agent_id
         if aid:
@@ -370,10 +370,8 @@ class Mem0Client:
         try:
             scope = self._get_scope_params(user_id, session_id, agent_id)
 
-            kwargs = {
-                **scope,
-                "top_k": limit,
-            }
+            # Mem0 2.x rejects top-level entity params in search()/get_all()
+            kwargs = {"filters": scope, "top_k": limit}
 
             if self._client:
                 result = self._client.search(query, **kwargs)
@@ -440,7 +438,7 @@ class Mem0Client:
         try:
             scope = self._get_scope_params(user_id, session_id, agent_id)
 
-            kwargs = {**scope}
+            kwargs = {"filters": scope}
             if limit:
                 kwargs["top_k"] = limit
             # Note: Mem0 may use page/page_size instead of offset
