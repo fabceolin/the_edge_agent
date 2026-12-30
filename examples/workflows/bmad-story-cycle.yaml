@@ -256,7 +256,7 @@ settings:
         - "--model"
         - "{model}"
         - "--effort"
-        - "max"
+        - "high"
         - "--autocompact"
         - "1M"
       verbose: true
@@ -271,14 +271,14 @@ settings:
         - "--model"
         - "{model}"
         - "--effort"
-        - "max"
+        - "high"
         - "--autocompact"
         - "1M"
       verbose: true
       timeout: 108000
     claude_trivial:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--effort", "low", "--autocompact", "1M"]
       verbose: true
       timeout: 108000
     claude_small:
@@ -288,12 +288,12 @@ settings:
       timeout: 108000
     claude_standard:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "high", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "medium", "--autocompact", "1M"]
       verbose: true
       timeout: 108000
     claude_transversal:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "xhigh", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "high", "--autocompact", "1M"]
       verbose: true
       timeout: 108000
     claude_high_risk:
@@ -303,7 +303,19 @@ settings:
       timeout: 108000
     claude_frontier:
       command: claude
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "xhigh", "--autocompact", "1M"]
+      verbose: true
+      timeout: 108000
+    # Opt-in heavy providers (via model_tiers / fix_model_tiers) to avoid exhausting
+    # 5-hour subscription windows by default on brownfield risk-elevated epics.
+    claude_fable:
+      command: claude
       args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-fable-5", "--effort", "xhigh", "--autocompact", "1M"]
+      verbose: true
+      timeout: 108000
+    claude_max:
+      command: claude
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "{model}", "--effort", "max", "--autocompact", "1M"]
       verbose: true
       timeout: 108000
     claude_finish:

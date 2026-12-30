@@ -64,7 +64,7 @@ settings:
       timeout: 108000
     claude:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "{model}", "--effort", "max", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "{model}", "--effort", "high", "--autocompact", "1M"]
       verbose: true
       timeout: 108000
 

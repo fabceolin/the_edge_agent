@@ -116,7 +116,8 @@ description: |
       small=gemini-4-hydrogen-medium, standard=gemini-4-carbon-medium,
       transversal=gemini-4-carbon-high, high_risk=gemini-4-neon-high e
       frontier=gemini-4-neon-xhigh (finish em gemini-4-hydrogen-low). No Claude, usa
-      sonnet/medium, opus/high e fable/xhigh. No Codex, Luna/low, Terra/medium-xhigh e
+      sonnet/low-medium e opus/medium-xhigh (`claude_fable` e `claude_max` ficam opt-in
+      via `model_tiers`). No Codex, Luna/low, Terra/medium-xhigh e
       Sol/high-xhigh. Riscos podem elevar o piso. `false` preserva o fallback conservador
       do harness escolhido.
     model_tiers (dict, opcional): remapeia rota efetiva -> nome de shell_provider.
@@ -312,7 +313,7 @@ settings:
         - "--model"
         - "{model}"
         - "--effort"
-        - "max"
+        - "high"
         - "--autocompact"
         - "1M"
       stdin_mode: pipe
@@ -1039,9 +1040,9 @@ nodes:
               "high_risk": "gemini-4-neon-high", "frontier": "gemini-4-neon-xhigh",
           },
           "claude": {
-              "trivial": "claude-sonnet-5", "small": "claude-sonnet-5/medium",
-              "standard": "claude-opus-5/high", "transversal": "claude-opus-5/xhigh",
-              "high_risk": "claude-opus-5/high", "frontier": "claude-fable-5/xhigh",
+              "trivial": "claude-sonnet-5/low", "small": "claude-sonnet-5/medium",
+              "standard": "claude-opus-5/medium", "transversal": "claude-opus-5/high",
+              "high_risk": "claude-opus-5/high", "frontier": "claude-opus-5/xhigh",
           },
           "codex": {
               "trivial": "gpt-5.6-luna/low", "small": "gpt-5.6-terra/medium",

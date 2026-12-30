@@ -911,6 +911,40 @@ def test_story_cycle_providers_match_the_balanced_policy() -> None:
     assert "model=gpt-5.6-luna" in args("codex_finish")
     assert "model_reasoning_effort=low" in args("codex_finish")
 
+    # Claude monotonic balanced policy: sonnet/low-medium -> opus/medium-xhigh;
+    # default orchestrator/review effort is high (not max), with fable/max opt-in.
+    def flag_value(name: str, flag: str) -> str:
+        a = args(name)
+        return a[a.index(flag) + 1]
+
+    assert flag_value("claude", "--model") == "{model}"
+    assert flag_value("claude", "--effort") == "high"
+    assert flag_value("claude_review", "--model") == "{model}"
+    assert flag_value("claude_review", "--effort") == "high"
+    assert flag_value("claude_trivial", "--model") == "claude-sonnet-5"
+    assert flag_value("claude_trivial", "--effort") == "low"
+    assert flag_value("claude_small", "--model") == "claude-sonnet-5"
+    assert flag_value("claude_small", "--effort") == "medium"
+    assert flag_value("claude_standard", "--model") == "claude-opus-5"
+    assert flag_value("claude_standard", "--effort") == "medium"
+    assert flag_value("claude_transversal", "--model") == "claude-opus-5"
+    assert flag_value("claude_transversal", "--effort") == "high"
+    assert flag_value("claude_high_risk", "--model") == "claude-opus-5"
+    assert flag_value("claude_high_risk", "--effort") == "high"
+    assert flag_value("claude_frontier", "--model") == "claude-opus-5"
+    assert flag_value("claude_frontier", "--effort") == "xhigh"
+    assert flag_value("claude_finish", "--model") == "claude-sonnet-5"
+    assert flag_value("claude_finish", "--effort") == "low"
+    assert flag_value("claude_fable", "--model") == "claude-fable-5"
+    assert flag_value("claude_fable", "--effort") == "xhigh"
+    assert flag_value("claude_max", "--model") == "{model}"
+    assert flag_value("claude_max", "--effort") == "max"
+
+    for wf_name in ("bmad-epic-waves.yaml", "bmad-create-story.yaml"):
+        wf = yaml.safe_load((WORKFLOWS / wf_name).read_text())
+        wf_args = wf["settings"]["shell_providers"]["claude"]["args"]
+        assert wf_args[wf_args.index("--effort") + 1] == "high"
+
 
 def test_discover_epic_falls_back_to_dot_agent_skills_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
