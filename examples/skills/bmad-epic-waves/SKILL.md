@@ -23,13 +23,13 @@ Read these files for detail, not from memory:
 Before any run:
 
 1. Check the engine: `/home/ubuntu/src/the_edge_agent/.venv/bin/tea run --help` must list
-   `--dot-schedule`. The YAML needs a `tea` version newer than 0.10.1.
+   `--dot-schedule`. If it does not, stop and tell the user: the YAML needs a `tea` version newer than 0.10.1.
 2. Resolve the absolute repository path. Inspect `git status -sb`, `git worktree list`, and `git stash list`.
 3. Check that the repository is on the branch that must receive the merges. The workflow uses the current branch.
 4. List the active processes: `pgrep -af 'tea run|bmad_epic_waves|claude|codex|agy|(^|/)pi( |$)'`.
    Find out which of them work on this repository.
-5. Do not start a second run on the same repository, not even a dry plan. A dry plan of the same epics
-   overwrites the temporary files of the active run.
+5. Do not start a second run on the same repository. Avoid a dry plan during a run too: without `deps`,
+   it starts an agent with write permission in the same checkout.
 6. For a new or multi-epic request, run a dry plan first. Report the candidate stories, the missing story
    files, the waves, and the blockers. Do not turn a dry plan into an execution without approval.
 
@@ -37,6 +37,20 @@ Preserve the changes of the user. Do not reset, stash, delete worktrees, or reso
 without explicit authorization. If the repository is dirty, ask for direction before a mutating run.
 
 ## Commands
+
+Start all three commands as long-running background processes: the dry plan, the run, and the review command
+of the report. Each one blocks until its work ends, and a run can take hours. Write the output to a file
+outside the repository:
+
+```bash
+nohup setsid env <command> > /absolute/path/run.log 2>&1 < /dev/null &
+```
+
+- Keep the parent process alive. It starts the next stories and does the final merge, the review, and the closure.
+- Do not kill the parent when a shell call times out. A timeout of your shell is not a failure of the run.
+- The stories in `tmux` can continue without the parent. Check it with
+  `pgrep -af 'bmad-epic-waves.yaml|bmad_epic_waves_batch_review'`.
+- The log stays silent while the stories run. Use `tmux` to see their progress.
 
 Dry plan. It runs no story, but one model call infers the graph unless the input has `deps`:
 
@@ -90,14 +104,33 @@ Do not kill windows or story processes. Panes can show source code, prompts, and
 as sensitive. The workflow owns story creation, merges, status changes, review, and retrospective. Do not
 repeat those edits yourself. Report progress, failures, conflicts, and blockers to the user.
 
+## Resume an interrupted run
+
+1. Check that no process of the old run is active, including the stories in `tmux`.
+2. If stories are in `review`, repeat the review first. Without a report, use section 4 of the guide.
+3. Run `git status` in each worktree of a `story/<key>` branch, and show uncommitted files to the user.
+   A new run reuses a clean worktree that has commits, and refuses to start when such a worktree is dirty.
+   **It deletes a worktree without new commits, with its uncommitted files.**
+4. Start the run again with the same `arg`. Another `arg` uses another directory, and the run refuses the old worktrees.
+
 ## After the run
 
 1. Read the final summary, `git status -sb`, the sprint status, and the remaining worktrees.
 2. Report the integrated stories, the test result, the closed epics, and everything that stays open.
 3. If stories stay in `review`, read the report. Correct the findings and commit the corrections.
 4. Then run the command in the section "Repetir o Review" of the report. It reviews only the pending stories.
+   If it contains `[REDACTED]`, fill in the real value first. The command refuses that text.
 5. After a review that ends without pending stories, run the workflow again to close the epics.
-   Use the epic or an explicit list as `arg`.
+   Use the epic or an explicit list as `arg`. This run also develops every story that is not `done`,
+   so make a dry plan first and show it to the user.
+
+Special cases:
+
+- **Provider error, such as a quota:** repeat the review with another harness. Add `--providers claude` to the
+  printed command to replace the reviewer, or `--fallback-harness claude` to add a fallback. In a new run,
+  use `review_harness` or `review_fallback_harness`.
+- **`per_story` with `review_handoff: "manual"`:** there is no batch report. The user gives the verdict of each
+  story in `review`. Section 4 of the guide has a review command for these stories.
 
 Rules:
 
@@ -106,7 +139,8 @@ Rules:
 - Repeat the review before a new run. A new run develops a story in `review` again.
 - A run without a test command closes no epic. Pass `test_command` when the workflow finds none.
 - If a halt names a stale or corrupt `batch-review-run.json`, show it to the user before you delete it.
-  Its open findings are lost.
+  Its open findings are lost, and the stories can then become `done` without the integration pass.
+  Note the findings, correct them, and commit before you repeat the review.
 - A red suite, a conflict, or a failed story is a blocker to report. Never use `git reset --hard`,
   `git checkout --`, or recursive deletion as cleanup.
 

@@ -50,7 +50,7 @@ O plano a seco não executa story nem cria worktree. Sem `deps`, ele chama um mo
 - os lotes projetados do review, com o lote `INTEGRATION` quando há mais de um lote;
 - o modelo de cada story, com `auto_model` ligado.
 
-Não rode um plano a seco dos mesmos épicos durante uma execução. Os dois gravam nos mesmos arquivos temporários.
+Evite um plano a seco no mesmo repositório durante uma execução. Os arquivos temporários são separados. Mas, sem `deps`, o plano inicia um agente com permissão de escrita no mesmo checkout.
 
 ### Passo 2: execução
 
@@ -96,8 +96,8 @@ flowchart TD
     F --> G{"Tudo APPROVED,<br/>suíte verde e<br/>passe válido?"}
     G -- "Não, e há rodada" --> H["Agente de correção: commit + suíte"]
     H --> F
-    G -- "Não, sem rodada" --> K["Promove só as APPROVED<br/>relatório com o comando de repetição"]
-    G -- "Interrupção" --> X["Não promove nenhuma story"]
+    G -- "Não, sem rodada e<br/>suíte verde" --> K["Promove só as APPROVED<br/>relatório com o comando de repetição"]
+    G -- "Interrupção, ou suíte<br/>vermelha sem rodada" --> X["Não promove nenhuma story<br/>relatório com o comando de repetição"]
     G -- "Sim" --> J["Promove review -> done"]
     J --> L["verify_epic: calcula os épicos completos"]
     K --> L
@@ -187,7 +187,11 @@ Sem o relatório, use a CLI com as stories em `review`:
   --defer-tests --test-command "make test"
 ```
 
-A CLI procura o registro que contém essas stories. Se houver mais de um, ela pede `--output-dir` e `--base-head`. O código de saída é `0` com tudo aprovado, `1` com pendências e `2` com argumentos ou registro inválidos.
+A CLI procura o registro que contém essas stories. Se houver mais de um, ela pede `--output-dir` e `--base-head`.
+
+**Sem um registro correspondente e sem `--base-head`, a CLI avisa, pula o passe de integração e pode promover as stories.** Passe em `--base-head` o commit anterior ao primeiro merge. Com essa base, o passe roda só se houver mais de um lote.
+
+O código de saída é `0` com tudo aprovado, `1` com pendências e `2` com argumentos ou registro inválidos.
 
 Um lote já concluído é reaproveitado quando a repetição usa o mesmo diretório, a mesma rodada e o mesmo `HEAD`.
 
@@ -212,14 +216,17 @@ O registro antigo não muda e continua pendente. Por isso, outra execução com 
 Um registro ilegível, ou com uma base que não serve mais, interrompe o review. Nada é revisado nem promovido. A mensagem dá o caminho do arquivo e termina com esta instrução:
 
 ```text
-If a run named here is obsolete, delete its batch-review-run.json file and repeat the review; its open findings are lost.
+If a run named here is obsolete, delete its batch-review-run.json file and repeat the review. Its open findings are lost, and its stories can then be promoted without the integration pass.
 ```
 
 1. Leia o arquivo e o relatório do mesmo diretório. Anote os achados que ainda valem.
-2. Apague só o `batch-review-run.json` citado. Não apague os outros diretórios.
-3. Repita o review.
+2. Corrija no código os achados anotados e commite.
+3. Apague só o `batch-review-run.json` citado. Não apague os outros diretórios.
+4. Repita o review.
 
 A remoção perde os achados de integração abertos daquele registro. Ela também perde a base, a lista de stories e a informação de que o passe era devido. A nova execução revê então só o próprio intervalo.
+
+**Sem o registro, as stories podem passar para `done` sem o passe de integração.** Se as stories pendentes cabem em um só lote, o passe não roda. O novo review não conhece os achados que as seguravam. Por isso, faça a correção do passo 2 antes de repetir o review.
 
 ---
 

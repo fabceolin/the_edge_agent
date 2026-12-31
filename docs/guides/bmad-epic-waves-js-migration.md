@@ -47,7 +47,7 @@ Both engines start a story when its own dependencies have merged.
 | `deps` | `deps` | Same shape: `{"10-2": ["10-1"]}`. It also skips the classification and the check for blockers in other epics. |
 | `devModel` | `dev_model` | The default depends on `dev_harness`, not on the session. A classified story ignores it: pass `"auto_model": false` to use one model for every story. |
 | `reviewModel` | `review_model` | The default is `claude-opus-5-5-high` through `agy`. `null` does not inherit a session model. |
-| `maxReviewCycles` | `max_review_cycles` | The default is also 3, but only in `per_story`. Without `review_mode`, this field selects `per_story`. With an explicit `batch_end`, it is ignored with a warning. |
+| `maxReviewCycles` | `max_review_cycles` | The default is also 3, but only in `per_story`. Without `review_mode`, this field selects `per_story`. With an explicit `batch_end`, it is ignored with a warning. **The values 1 and 0 are different.** See the section about `maxReviewCycles`. |
 | `autoAccept` | **Removed** | Nearest: `max_review_cycles` with `"review_handoff": "manual"`. A story without approval merges with the status `review`, not `done`. A `BLOCKED` story does not merge. |
 | `autoModel` | `auto_model` | The default is `true`, not `false`. Risk flags can also raise the model route. After a failure, the YAML can escalate up to `frontier`. |
 | `modelTiers` | `model_tiers` | A value is the name of a shell provider in `bmad-story-cycle.yaml`, not a `{model, effort}` object. The YAML has six routes: it adds `transversal` and `high_risk`. |
@@ -66,6 +66,15 @@ Both engines start a story when its own dependencies have merged.
 | `runRetrospective` | `run_retrospective` | One document for the whole run, not one for each epic. As before, `false` also skips the change of the epic status. |
 | `flipEpicStatus` | `flip_epic_status` | With several epics, code writes the status, and only for complete epics. |
 | `targetBranch` | **Removed** | The YAML always merges into the current branch of the repository. Nearest: check out the target branch before the run. |
+
+### `maxReviewCycles` in detail
+
+| Value | JavaScript | YAML |
+| --- | --- | --- |
+| `1` | One cycle. The gate stays: a story without approval does not merge. | `review_handoff` defaults to `manual`. A story without approval merges with the status `review`, unless it is `BLOCKED`. |
+| `0` | Falls back to 3. | The review is off, and `review_handoff` defaults to `manual`. Every story merges with the status `review`. |
+
+To keep the JavaScript gate with one cycle, pass `"max_review_cycles": 1, "review_handoff": "block"`. With this setting, the YAML runs one review and no fix. To also get one fix and a new review, use `2`.
 
 ### `stopOnWaveFailure` in detail
 
