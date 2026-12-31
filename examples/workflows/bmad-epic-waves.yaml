@@ -36,10 +36,12 @@ description: |
     arg (obrigatório): "epic-10", "10" ou 10
     repo_path (obrigatório): path absoluto do repo alvo
     only_wave (int, opcional): roda só a onda N (respeita teto de agentes)
-    max_review_cycles (int, default 3): ciclos de review AUTOMÁTICO por story.
+    max_review_cycles (int, default 3): ciclos de review AUTOMÁTICO por story (modo `per_story`).
       `0` desliga o review (dev -> finish); `1` roda um review e, se reprovar, um único
       fix final que não é re-revisado. Ver `review_handoff`.
-    review_mode (str, "per_story"|"batch_end"; default "per_story"):
+    review_mode (str, "per_story"|"batch_end"; default "batch_end"):
+      Sem `review_mode`, passar `max_review_cycles` ou `review_handoff` mantém `per_story`.
+      Com `review_mode: "batch_end"` explícito, esses dois campos são ignorados (com aviso).
       `per_story` = comportamento clássico: cada story passa pelos ciclos de review no
       próprio worktree antes de integrar.
       `batch_end` = todas as stories rodam nas ondas SEM review por story (força
@@ -47,10 +49,10 @@ description: |
       e, ao final de todas as ondas, executa um batch code review paralelo, read-only e
       cross-model (com fallback opcional de provider, loop opcional de fix+teste+re-review
       e promoção automática das `APPROVED` para `done` antes do `verify_epic`).
-    defer_tests (bool, default false): quando true, cada story pula a suíte completa
+    defer_tests (bool, default true em `batch_end`, false em `per_story`): quando true, cada story pula a suíte completa
       (`test_command`) dentro do próprio worktree (roda apenas testes direcionados + lint)
       e a suíte completa roda uma vez após todas as ondas integrarem (no `batch_review`
-      e/ou `verify_epic`). Ideal em conjunto com `review_mode: "batch_end"`.
+      e/ou `verify_epic`).
     batch_review_max_stories (int, default 4): máximo de stories por lote no review final
       (agrupadas por épico em lotes balanceados).
     batch_review_max_parallel (int, default 4): lotes revisados em paralelo por pool.
@@ -168,8 +170,8 @@ state_schema:
   epic_num: str
   epic_key: str
   max_review_cycles: int
-  review_mode: str            # per_story (default) | batch_end
-  defer_tests: bool           # default false: adia suíte completa para o fim do épico
+  review_mode: str            # batch_end (default) | per_story
+  defer_tests: bool           # default true em batch_end: adia suíte completa para o fim do épico
   batch_review_max_stories: int
   batch_review_max_parallel: int
   batch_review_max_rounds: int
@@ -1425,10 +1427,13 @@ nodes:
       # skills_dir = repo principal (a worktree nao tem .claude/skills). Em dry_run, repo principal.
       # Política de review: per_story (clássico) vs batch_end (ondas rápidas sem review
       # por story + batch code review cross-model no final de todas as ondas).
-      review_mode = str(state.get("review_mode") or "per_story").strip().lower()
-      if review_mode not in {"per_story", "batch_end"}:
-          raise ValueError(f"review_mode inválido: {review_mode!r}; use 'per_story' ou 'batch_end'")
-      defer_tests = bool(state.get("defer_tests", False))
+      # Os nós seguintes leem review_mode/defer_tests resolvidos aqui (common_out).
+      from the_edge_agent.bmad_epic_waves_policy import resolve_review_policy
+      policy = resolve_review_policy(state)
+      review_mode, defer_tests = policy.review_mode, policy.defer_tests
+      print(f"Política de review: review_mode={review_mode}, defer_tests={defer_tests} ({policy.reason}).")
+      if policy.ignored_fields:
+          print(f"Campos ignorados em batch_end: {', '.join(policy.ignored_fields)}")
       review_spec = resolve_harness(
           state.get("review_harness"),
           command=state.get("review_harness_command") or "",
