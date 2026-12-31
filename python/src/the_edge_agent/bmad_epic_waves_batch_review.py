@@ -10,7 +10,10 @@ After all waves integrate, this module orchestrates the deferred review stage:
 1. Groups integrated stories pending review by epic into balanced batches.
 2. Runs parallel, strictly read-only cross-model adversarial reviews across one
    or more CLI providers (``agy``, ``claude``, ``codex``) with automatic
-   cross-provider fallback and resumable per-round caching.
+   cross-provider fallback and resumable per-round caching. With
+   ``integration_pass``, one more reviewer reads the whole run and looks only
+   for defects between stories; its verdicts can reopen or block a story, never
+   approve one that its batch did not approve.
 3. Parses the structured ``## Veredito por Story`` table and verified findings
    fail-closed (missing stories, unparseable output, or contradictory
    CRITICAL/HIGH counts are never treated as ``APPROVED``).
@@ -38,10 +41,10 @@ import re
 import subprocess
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import yaml
 
@@ -70,6 +73,12 @@ DEFAULT_FIX_EFFORT: dict[str, str] = {
     "claude": "high",
     "codex": "xhigh",
 }
+
+
+INTEGRATION_BATCH_ID = "INTEGRATION"
+
+# Most severe first. A story takes the most severe of its two verdicts.
+_VERDICT_SEVERITY = ("BLOCKED", "CHANGES_REQUESTED", "ERROR", "MISSING", "APPROVED")
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +141,8 @@ class ReviewFinding:
     body: str
     batch_id: str
     round_num: int
+    # Integration pass only: every story of the run that the finding names.
+    involved_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -185,6 +196,11 @@ class BatchReviewConfig:
     extra_rules: str = ""
     promote_approved: bool = True
     lock_owner: str = ""
+    # One more read-only review over ``run_base_head..HEAD``, for defects between
+    # stories. It runs when round 1 has more than one batch, or when forced.
+    integration_pass: bool = False
+    integration_force: bool = False
+    integration_story_keys: list[str] = field(default_factory=list)  # empty: story_keys
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +532,23 @@ def plan_review_batches(
 # ---------------------------------------------------------------------------
 
 
+_READ_ONLY_RULES = """\
+- **100% READ-ONLY.** NEVER create, edit, delete, stage, or commit any file in the repository.
+- NEVER run `git push`, `git add`, `git commit`, `git reset`, `git checkout`, `git stash`, or any destructive or production/deploy command.
+- You may inspect files with read/grep tools and run read-only `git diff` / `git show` / `git log` commands.
+- **Credential hygiene:** NEVER echo real credentials, API keys, tokens, or sensitive production PII in your output.
+- **Background-process hygiene:** Before outputting your final response, make sure no background task or child process remains running (if your harness provides task management such as `manage_task`, list and kill all active tasks so the headless CLI exits cleanly).
+"""
+
+
+def _format_prior_findings(findings: Sequence[ReviewFinding]) -> str:
+    return "\n".join(
+        f"- **[{f.severity}] [{f.story_short_id}] {f.title}** (`{f.location}`)\n"
+        + ("\n".join(f"  {line}" for line in f.body.splitlines()[:6]) if f.body else "")
+        for f in findings
+    )
+
+
 def build_batch_review_prompt(
     batch: ReviewBatch,
     *,
@@ -559,13 +592,7 @@ def build_batch_review_prompt(
 
     round_section = ""
     if round_num > 1:
-        finding_lines = []
-        for f in prior_findings:
-            finding_lines.append(
-                f"- **[{f.severity}] [{f.story_short_id}] {f.title}** (`{f.location}`)\n"
-                + ("\n".join(f"  {line}" for line in f.body.splitlines()[:6]) if f.body else "")
-            )
-        findings_block = "\n".join(finding_lines) if finding_lines else "- (verify fix overlap / no regression introduced)"
+        findings_block = _format_prior_findings(prior_findings) or "- (verify fix overlap / no regression introduced)"
         range_note = (
             f"Inspect the fix diff with `git diff {fix_commit_range}` and verify the current files on disk at HEAD `{head_sha}`."
             if fix_commit_range
@@ -592,12 +619,7 @@ Check BOTH:
 Batch: `{batch.batch_id}` — {batch.title} (Round #{round_num})
 
 ## STRICT SAFETY & READ-ONLY RULES
-- **100% READ-ONLY.** NEVER create, edit, delete, stage, or commit any file in the repository.
-- NEVER run `git push`, `git add`, `git commit`, `git reset`, `git checkout`, `git stash`, or any destructive or production/deploy command.
-- You may inspect files with read/grep tools and run read-only `git diff` / `git show` / `git log` commands.
-- **Credential hygiene:** NEVER echo real credentials, API keys, tokens, or sensitive production PII in your output.
-- **Background-process hygiene:** Before outputting your final response, make sure no background task or child process remains running (if your harness provides task management such as `manage_task`, list and kill all active tasks so the headless CLI exits cleanly).
-{extra_section}
+{_READ_ONLY_RULES}{extra_section}
 ## WHAT TO REVIEW
 Review EVERY story in this batch ({expected_ids}) against the ACTUAL code currently at HEAD `{head_sha}` (not just the original merge commit, because later stories or post-integration fixes may have modified or resolved things — verify every potential finding directly on disk!).
 
@@ -637,6 +659,96 @@ Para cada achado:
 ### [CRITICAL|HIGH|MEDIUM] [<story_id>] Título curto — `caminho/arquivo:linha`
 - **Prova no HEAD:** <o que está literalmente no código atual>
 - **Impacto:** <falha real em produção / violação de AC / segurança>
+- **Correção cirúrgica:** <o que mudar em 1-3 linhas>
+"""
+
+
+def build_integration_review_prompt(
+    batch: ReviewBatch,
+    *,
+    repo_path: str,
+    base_sha: str,
+    head_sha: str,
+    communication_language: str = "Português",
+    round_num: int = 1,
+    prior_findings: Sequence[ReviewFinding] = (),
+    suite_status_note: str = "",
+    extra_rules: str = "",
+) -> str:
+    """Build the read-only prompt that looks only for defects between stories."""
+    commit_range = f"{base_sha}..{head_sha}"
+    stories_text = "\n".join(
+        f"- `{s.short_id}` (`{s.key}`): spec `{s.story_file}`"
+        + (f", merge `{s.merge_sha}`" if s.merge_sha else "")
+        for s in batch.stories
+    )
+    expected_ids = ", ".join(f"`{s.short_id}`" for s in batch.stories)
+    round_section = ""
+    if round_num > 1:
+        findings_block = _format_prior_findings(prior_findings) or "- (no prior integration finding)"
+        round_section = f"""
+## VERIFICATION ROUND #{round_num} FOCUS
+Fixes were committed after the previous round. The range above already includes them.
+
+Prior integration findings to verify:
+{findings_block}
+
+Report again every prior finding that is still present at HEAD `{head_sha}`. Also check that the fixes did not break a contract between stories.
+"""
+    suite_section = f"\n## CURRENT SUITE STATUS\n{suite_status_note}\n" if suite_status_note else ""
+    extra_section = f"\n## REPOSITORY-SPECIFIC SAFETY RULES\n{extra_rules.strip()}\n" if extra_rules.strip() else ""
+
+    return f"""You are a senior adversarial code reviewer running the integration pass of a BMAD epic review on repository `{repo_path}` at HEAD `{head_sha}`.
+Batch: `{batch.batch_id}` (Round #{round_num})
+
+## STRICT SAFETY & READ-ONLY RULES
+{_READ_ONLY_RULES}{extra_section}
+## WHAT TO REVIEW
+Review the complete change set `{commit_range}`. The diff is not in this prompt. Read it with git:
+1. `git diff --stat {commit_range}`
+2. `git log --merges --oneline {commit_range}`
+3. `git diff {commit_range} -- <path>` for each file that more than one story touches or depends on.
+
+Stories in this run:
+{stories_text}
+{round_section}{suite_section}
+## SCOPE: ONLY DEFECTS BETWEEN STORIES
+Other reviewers already check each story against its own acceptance criteria. Do NOT repeat that work. Report a defect only when it comes from the combination of stories, or of a story and code that another story changed:
+1. **Contracts:** one story calls an API, function, event, or CLI in a way that another story does not provide.
+2. **Schemas:** models, payloads, or types for the same data that diverge.
+3. **Migrations:** wrong order, conflicting heads, or a migration that undoes another one.
+4. **Routes:** duplicated, shadowed, or missing routes, handlers, or registrations.
+5. **Configuration:** environment variables, settings, or flags with different names, defaults, or meanings.
+6. **Duplicated logic:** the same rule implemented twice with different behavior.
+
+## NOISE FILTER (CRITICAL)
+- Do NOT report style nits, cosmetic preferences, doc wording, or speculative "what-if" issues.
+- Report ONLY **CRITICAL**, **HIGH**, and genuinely impactful **MEDIUM** defects that you **verified directly in the files at HEAD `{head_sha}`** with exact `path:line`.
+- Every reported finding reopens ALL the stories that it names. Name each story that must change or be reviewed again, and no other.
+- A story that no finding names has the verdict `APPROVED`.
+- If you cannot read the range `{commit_range}`, do NOT approve: explain the problem and omit the verdict table.
+
+## REQUIRED OUTPUT FORMAT (respond in {communication_language}, concise, exact structure; keep the labels as written)
+
+# Review: {batch.batch_id}
+
+## Veredito por Story
+
+| Story | Veredito | Critical | High | Medium | Resumo |
+| :--- | :--- | :-: | :-: | :-: | :--- |
+| <story_id> | APPROVED ou CHANGES_REQUESTED ou BLOCKED | 0 | 0 | 0 | <1 frase objetiva> |
+
+(OBRIGATÓRIO: inclua EXATAMENTE UMA linha na tabela acima para CADA story desta execução: {expected_ids}.)
+
+## Achados Verificados
+
+(Se não houver nenhum achado verificado, escreva exatamente: `Nenhum achado CRITICAL, HIGH ou MEDIUM verificado no HEAD.`.)
+
+Para cada achado:
+### [CRITICAL|HIGH|MEDIUM] [<story_id>] Título curto - `caminho/arquivo:linha`
+- **Stories envolvidas:** <story_id>, <story_id>
+- **Prova no HEAD:** <o que está literalmente no código atual, nos dois lados>
+- **Impacto:** <falha real causada pela combinação das stories>
 - **Correção cirúrgica:** <o que mudar em 1-3 linhas>
 """
 
@@ -690,7 +802,7 @@ Comunique-se em {communication_language}.
 - **Higiene de processos em background:** antes de encerrar e imprimir `BATCH_FIX_DONE`, confirme que nenhuma task/processo em background ficou ativo (ex.: `manage_task(action="list")` e `kill` em qualquer task pendente) para o CLI headless finalizar sem travar.
 {extra_section}
 ## STORIES COM CHANGES_REQUESTED
-{chr(10).join(story_summary_lines) or '- (apenas falha da suíte de integração)'}
+{chr(10).join(story_summary_lines) or '- (nenhuma story; corrija os achados e a falha da suíte listados abaixo)'}
 
 ## ACHADOS VERIFICADOS PARA CORRIGIR
 {findings_text}
@@ -931,6 +1043,167 @@ def parse_batch_review_report(
         missing_keys=tuple(missing_keys),
         warnings=tuple(warnings),
     )
+
+
+_INTEGRATION_HEADING_RE = re.compile(
+    r"^#{2,6}\s+(?:\d+[.)]\s*)?[*`\[\s]*(CRITICAL|HIGH|MEDIUM)\b[*`\]:\s]*(.*)$", re.I
+)
+_INVOLVED_LINE_RE = re.compile(
+    r"^[-*\s]*(?:stories\s+envolvidas|hist[óo]rias\s+envolvidas|involved\s+stories|stories\s+involved)\b(.*)$",
+    re.I,
+)
+_STORY_ID_RE = r"[A-Za-z0-9_.]+(?:-[A-Za-z0-9_.]+)+"
+# Story ids that open a finding heading: "[1-2, 1-3]", "[1-2] [1-3]" or "1-2, 1-3".
+_LEADING_STORIES_RE = re.compile(
+    rf"^((?:\[[^\]]*\]\s*)+|`?{_STORY_ID_RE}`?(?:\s*[,/&+]\s*`?{_STORY_ID_RE}`?)*)\s*(.*)$"
+)
+_TITLE_LOCATION_RE = re.compile(r"^(.*?)(?:\s+[\u2014\u2013-]\s+`([^`]+)`)?\s*$")
+
+
+def _named_stories(text: str, batch: ReviewBatch) -> tuple[list[StoryReviewInput], list[str]]:
+    """Return ``(stories of the batch named in text, ids that match no story)``."""
+    known: list[StoryReviewInput] = []
+    unknown: list[str] = []
+    by_id = {i.lower(): s for s in batch.stories for i in (s.short_id, s.key)}
+    for token in re.findall(r"[A-Za-z0-9_.-]+", text):
+        token = token.strip(".-")
+        story = by_id.get(token.lower())
+        if story is None:
+            if re.fullmatch(_STORY_ID_RE, token):
+                unknown.append(token)
+        elif story not in known:
+            known.append(story)
+    return known, unknown
+
+
+def parse_integration_report(
+    markdown: str,
+    batch: ReviewBatch,
+    *,
+    provider: str = "",
+    model: str = "",
+    round_num: int = 1,
+) -> ParsedBatchReport:
+    """Parse the integration pass report, fail-closed.
+
+    The verdict table is the one of a batch report. Each finding reopens every
+    story that it names in the heading or in ``Stories envolvidas``. A finding
+    that cannot be tied to a story makes the report invalid (``table_found`` is
+    false), so the caller tries the next provider.
+    """
+    base = parse_batch_review_report(
+        markdown, batch, provider=provider, model=model, round_num=round_num
+    )
+    # The batch parser's findings, and its warnings about them, are not used:
+    # it drops a heading that it cannot match and knows one story per finding.
+    warnings = [w for w in base.warnings if not w.startswith("finding heading")]
+    invalid = False
+
+    raw_findings: list[dict[str, Any]] = []
+    collecting = False
+    for line in markdown.splitlines():
+        stripped = line.strip()
+        heading = _INTEGRATION_HEADING_RE.match(stripped)
+        if heading:
+            rest = heading.group(2).strip()
+            lead = _LEADING_STORIES_RE.match(rest)
+            ids, rest = lead.groups() if lead else ("", rest)
+            title = _TITLE_LOCATION_RE.match(rest)
+            known, unknown = _named_stories(ids, batch)
+            raw_findings.append(
+                {
+                    "severity": heading.group(1).upper(),
+                    "stories": known,
+                    "unknown": unknown,
+                    "title": (title.group(1) if title else rest).strip(" *"),
+                    "location": (title.group(2) if title else "") or "",
+                    "body": [],
+                }
+            )
+            collecting = True
+            continue
+        if not raw_findings:
+            continue
+        current = raw_findings[-1]
+        if stripped.startswith("## "):
+            collecting = False
+        # Checked even after a "## " line: a story named here must not be lost.
+        involved = _INVOLVED_LINE_RE.match(stripped)
+        if involved:
+            known, unknown = _named_stories(involved.group(1), batch)
+            if not known and not unknown:
+                invalid = True
+                warnings.append(f"finding {current['title']!r} has an empty story list")
+            current["stories"].extend(s for s in known if s not in current["stories"])
+            current["unknown"].extend(unknown)
+        if collecting:
+            current["body"].append(line)
+
+    findings: list[ReviewFinding] = []
+    for raw in raw_findings:
+        if raw["unknown"]:
+            warnings.append(f"finding {raw['title']!r} names unknown stories {raw['unknown']}")
+        if not raw["stories"]:
+            invalid = True
+            warnings.append(f"finding {raw['title']!r} names no story of this run")
+            continue
+        findings.append(
+            ReviewFinding(
+                severity=raw["severity"],
+                story_key=raw["stories"][0].key,
+                story_short_id=raw["stories"][0].short_id,
+                title=raw["title"],
+                location=raw["location"],
+                body="\n".join(raw["body"]).strip(),
+                batch_id=batch.batch_id,
+                round_num=round_num,
+                involved_keys=tuple(s.key for s in raw["stories"]),
+            )
+        )
+
+    verdicts: dict[str, StoryVerdict] = {}
+    for key, v in base.verdicts.items():
+        own = [f for f in findings if key in f.involved_keys]
+        counts = {
+            sev: max(count, sum(f.severity == sev for f in own))
+            for sev, count in (("CRITICAL", v.critical), ("HIGH", v.high), ("MEDIUM", v.medium))
+        }
+        verdict = v.verdict
+        if verdict in ("APPROVED", "ERROR") and any(counts.values()):
+            verdict = "CHANGES_REQUESTED"
+        summary = v.summary
+        if own:
+            summary = "Passe de integração: " + "; ".join(f.title for f in own)
+        verdicts[key] = replace(
+            v,
+            verdict=verdict,
+            critical=counts["CRITICAL"],
+            high=counts["HIGH"],
+            medium=counts["MEDIUM"],
+            summary=summary,
+        )
+
+    return ParsedBatchReport(
+        table_found=base.table_found and not invalid,
+        verdicts=verdicts,
+        findings=tuple(findings),
+        missing_keys=base.missing_keys,
+        warnings=tuple(warnings),
+    )
+
+
+def combine_verdicts(
+    batch: Mapping[str, StoryVerdict],
+    integration: Mapping[str, StoryVerdict],
+) -> dict[str, StoryVerdict]:
+    """Keep the more severe verdict of each story that a batch reviewed."""
+    return {
+        key: min(
+            [verdict, *([integration[key]] if key in integration else [])],
+            key=lambda v: _VERDICT_SEVERITY.index(v.verdict),
+        )
+        for key, verdict in batch.items()
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1333,13 +1606,23 @@ def run_review_round(
     suite_status_note: str = "",
     review_runner: ReviewRunner | None = None,
     retry_delay_seconds: float = 2.0,
-) -> tuple[dict[str, dict], dict[str, StoryVerdict], list[ReviewFinding]]:
-    """Execute all review batches for one round in parallel with fallback."""
+    integration_batch: ReviewBatch | None = None,
+    integration_base: str = "",
+) -> tuple[
+    dict[str, dict], dict[str, StoryVerdict], list[ReviewFinding], ParsedBatchReport | None
+]:
+    """Execute all review batches for one round in parallel with fallback.
+
+    ``integration_batch`` runs beside the batches. Its report is the last item of
+    the result and never enters the batch verdicts or findings. It is ``None``
+    when the pass did not run or failed in every provider.
+    """
     round_dir.mkdir(parents=True, exist_ok=True)
     progress_path = round_dir / "progress.json"
     repo_path = Path(config.repo_path)
     pools = config.providers
     fallbacks = config.fallback_providers
+    all_batches = [*batches, *([integration_batch] if integration_batch else [])]
 
     progress: dict = {
         "round": round_num,
@@ -1353,7 +1636,7 @@ def run_review_round(
                 "primary": pools[b.primary_provider_idx % len(pools)].label(),
                 "stories": [s.key for s in b.stories],
             }
-            for b in batches
+            for b in all_batches
         },
     }
     _write_json_atomic(progress_path, progress)
@@ -1361,13 +1644,17 @@ def run_review_round(
     def _run_one(batch: ReviewBatch) -> tuple[dict, ParsedBatchReport]:
         out_md = round_dir / f"{batch.batch_id}.md"
         out_err = round_dir / f"{batch.batch_id}.err"
+        is_integration = batch.batch_id == INTEGRATION_BATCH_ID
+        parse_report = parse_integration_report if is_integration else parse_batch_review_report
+        # An integration report is valid only for the same HEAD and the same base.
+        cache_key = f"{integration_base}..{head_sha}" if is_integration else head_sha
 
         # Resumable cache — only valid for the exact same HEAD and complete parse.
         if out_md.exists():
             cached = out_md.read_text(encoding="utf-8", errors="replace")
-            head_ok, c_prov, c_model = _cached_header_matches(cached, head_sha)
+            head_ok, c_prov, c_model = _cached_header_matches(cached, cache_key)
             if head_ok:
-                parsed = parse_batch_review_report(
+                parsed = parse_report(
                     cached, batch, provider=c_prov, model=c_model, round_num=round_num
                 )
                 if parsed.table_found and not parsed.missing_keys:
@@ -1384,18 +1671,32 @@ def run_review_round(
                     )
 
         batch_keys = {s.key for s in batch.stories}
-        batch_prior = [f for f in prior_findings if f.story_key in batch_keys]
-        prompt = build_batch_review_prompt(
-            batch,
-            repo_path=str(repo_path),
-            head_sha=head_sha,
-            communication_language=config.communication_language,
-            round_num=round_num,
-            prior_findings=batch_prior,
-            fix_commit_range=fix_commit_range,
-            suite_status_note=suite_status_note,
-            extra_rules=config.extra_rules,
-        )
+        if is_integration:
+            prompt = build_integration_review_prompt(
+                batch,
+                repo_path=str(repo_path),
+                base_sha=integration_base,
+                head_sha=head_sha,
+                communication_language=config.communication_language,
+                round_num=round_num,
+                prior_findings=[f for f in prior_findings if f.batch_id == INTEGRATION_BATCH_ID],
+                suite_status_note=suite_status_note,
+                extra_rules=config.extra_rules,
+            )
+        else:
+            prompt = build_batch_review_prompt(
+                batch,
+                repo_path=str(repo_path),
+                head_sha=head_sha,
+                communication_language=config.communication_language,
+                round_num=round_num,
+                prior_findings=[
+                    f for f in prior_findings if batch_keys & {f.story_key, *f.involved_keys}
+                ],
+                fix_commit_range=fix_commit_range,
+                suite_status_note=suite_status_note,
+                extra_rules=config.extra_rules,
+            )
         (round_dir / f"{batch.batch_id}.prompt.txt").write_text(prompt, encoding="utf-8")
 
         attempt_specs = _provider_attempt_order(batch, pools, fallbacks)
@@ -1416,7 +1717,7 @@ def run_review_round(
                     )
                 last_rc = rc
                 err_logs.append(f"[provider={spec.label()} attempt={attempt} rc={rc}]\n{stderr}")
-                parsed = parse_batch_review_report(
+                parsed = parse_report(
                     stdout,
                     batch,
                     provider=spec.executable,
@@ -1427,7 +1728,7 @@ def run_review_round(
                 if rc == 0 and parsed.table_found and not parsed.missing_keys:
                     header = (
                         f"<!-- reviewed_by={spec.executable} model={spec.model} "
-                        f"head={head_sha} round={round_num} -->\n"
+                        f"head={cache_key} round={round_num} -->\n"
                     )
                     out_md.write_text(header + stdout + "\n", encoding="utf-8")
                     out_err.write_text("\n".join(err_logs), encoding="utf-8")
@@ -1450,7 +1751,8 @@ def run_review_round(
                         stdout + "\n", encoding="utf-8"
                     )
                 err_logs.append(
-                    f"[parse_check table_found={parsed.table_found} missing={list(parsed.missing_keys)}]"
+                    f"[parse_check table_found={parsed.table_found} missing={list(parsed.missing_keys)} "
+                    f"warnings={list(parsed.warnings)}]"
                 )
             except subprocess.TimeoutExpired:
                 last_rc = 124
@@ -1536,9 +1838,10 @@ def run_review_round(
     batch_results: dict[str, dict] = {}
     verdicts_out: dict[str, StoryVerdict] = {}
     findings_out: list[ReviewFinding] = []
+    integration_report: ParsedBatchReport | None = None
     futs: dict[concurrent.futures.Future, ReviewBatch] = {}
     try:
-        for batch in batches:
+        for batch in all_batches:
             pool_idx = batch.primary_provider_idx % len(executors)
             progress["batches"][batch.batch_id]["status"] = "running"
             futs[executors[pool_idx].submit(_run_one, batch)] = batch
@@ -1550,11 +1853,14 @@ def run_review_round(
             batch_results[batch.batch_id] = res
             progress["batches"][batch.batch_id].update(res)
             _write_json_atomic(progress_path, progress)
-            verdicts_out.update(parsed.verdicts)
-            findings_out.extend(parsed.findings)
+            if batch is integration_batch:
+                integration_report = parsed if res["status"] != "failed" else None
+            else:
+                verdicts_out.update(parsed.verdicts)
+                findings_out.extend(parsed.findings)
             done = len(batch_results)
             print(
-                f"batch_review R{round_num} [{done}/{len(batches)}] {batch.batch_id} "
+                f"batch_review R{round_num} [{done}/{len(all_batches)}] {batch.batch_id} "
                 f"({res.get('provider') or 'none'}): {res['status']} in {res.get('duration_s')}s",
                 flush=True,
             )
@@ -1564,7 +1870,7 @@ def run_review_round(
 
     progress["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     _write_json_atomic(progress_path, progress)
-    return batch_results, verdicts_out, findings_out
+    return batch_results, verdicts_out, findings_out, integration_report
 
 
 # ---------------------------------------------------------------------------
@@ -1685,7 +1991,9 @@ def render_consolidated_report(summary: dict) -> str:
 
     open_findings = summary.get("open_findings", [])
     lines.extend(["", "## Achados em Aberto", ""])
-    if not open_findings:
+    if not open_findings and summary.get("integration_findings"):
+        lines.append("Nenhum achado dos lotes em aberto. Veja os achados do passe de integração abaixo.")
+    elif not open_findings:
         lines.append("Nenhum achado CRITICAL, HIGH ou MEDIUM em aberto.")
     else:
         for f in open_findings:
@@ -1696,12 +2004,59 @@ def render_consolidated_report(summary: dict) -> str:
                 lines.append(f["body"])
             lines.append("")
 
+    integration = summary.get("integration")
+    if integration:
+        if not integration["ok"]:
+            result = "**falhou**, nenhuma story foi promovida"
+        else:
+            result = "executado" if integration["ran"] else "não executado"
+        lines.extend(["", "## Passe de Integração", "", f"- **Resultado:** {result}"])
+        if integration["reason"]:
+            lines.append(f"- **Motivo:** {integration['reason']}")
+        integration_findings = summary.get("integration_findings", [])
+        lines.extend([f"- **Achados em aberto:** {len(integration_findings)}", ""])
+        for f in integration_findings:
+            lines.append(f"### [{f['severity']}] {f['title']} (`{f['location'] or 'sem local'}`)")
+            lines.append(f"- **Stories reabertas:** {', '.join(f'`{k}`' for k in f['involved_keys'])}")
+            if f.get("body"):
+                lines.append(f["body"])
+            lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
 # ---------------------------------------------------------------------------
 # End-to-end orchestrator
 # ---------------------------------------------------------------------------
+
+
+def _resolve_integration_base(repo: Path, base: str) -> tuple[str, str]:
+    """Return ``(short sha, "")``, or ``("", reason)`` when ``base..HEAD`` shows nothing."""
+    if not base:
+        return "", "integration pass not run: run_base_head is empty"
+    if not is_ancestor(str(repo), base):
+        return "", f"integration pass not run: run_base_head {base!r} is not an ancestor of HEAD"
+    sha = _git_out(repo, "rev-parse", f"{base}^{{commit}}")
+    if sha == _git_out(repo, "rev-parse", "HEAD"):
+        return "", f"integration pass not run: no commits after run_base_head {base!r}"
+    return sha[:12], ""
+
+
+def _outside_integration_keys(
+    verdicts: Mapping[str, StoryVerdict],
+    findings: Sequence[ReviewFinding],
+    story_keys: Sequence[str],
+) -> list[str]:
+    """List the stories outside this review that the pass rejected on their own.
+
+    A finding that also names a story of this review already holds that story
+    back, so it is not listed.
+    """
+    inside = set(story_keys)
+    shared = {k for f in findings if inside & set(f.involved_keys) for k in f.involved_keys}
+    alone = {k for f in findings if not inside & set(f.involved_keys) for k in f.involved_keys}
+    rejected = {k for k, v in verdicts.items() if v.verdict != "APPROVED"}
+    return sorted(alone | (rejected - inside - shared), key=_natural_key)
 
 
 def execute_batch_review(
@@ -1729,6 +2084,8 @@ def execute_batch_review(
             "rounds": [],
             "verdicts": {},
             "open_findings": [],
+            "integration": {"ran": False, "ok": True, "reason": "no stories to review"},
+            "integration_findings": [],
             "report_path": "",
             "summary_path": "",
             "suite_green": None,
@@ -1771,7 +2128,17 @@ def execute_batch_review(
     stories_by_key = {s.key: s for s in stories}
 
     rounds_log: list[dict] = []
+    batch_verdicts: dict[str, StoryVerdict] = {}
+    # Always batch_verdicts combined with integration_verdicts. Every decision
+    # about a story (approved, to fix, next round, promotion) reads this one.
     final_verdicts: dict[str, StoryVerdict] = {}
+    # Last valid report of the integration pass, replaced as a whole.
+    integration_verdicts: dict[str, StoryVerdict] = {}
+    integration_findings: list[ReviewFinding] = []
+    integration = {"ran": False, "ok": True, "reason": "integration pass is disabled"}
+    integration_due = False
+    integration_stories: list[StoryReviewInput] = []
+    integration_base = ""
     findings_by_story: dict[str, list[ReviewFinding]] = {}
     fix_commits: list[str] = []
     halt_reason = ""
@@ -1819,8 +2186,42 @@ def execute_batch_review(
             max_stories=config.max_stories_per_batch,
             num_providers=len(config.providers),
         )
+        # Decided once: each later round follows a fix commit, so the pass repeats.
+        if round_num == 1 and config.integration_pass:
+            integration_due = len(batches) > 1 or config.integration_force
+            if not integration_due:
+                integration["reason"] = "a single batch already reviewed every story"
+            else:
+                # Resolved once: a symbolic base must not move with the fix commits.
+                integration_base, base_error = _resolve_integration_base(
+                    repo_path, config.run_base_head
+                )
+                integration.update(ok=not base_error, reason=base_error)
+                integration_stories = (
+                    discover_story_review_inputs(
+                        repo_path,
+                        config.integration_story_keys,
+                        implementation_artifacts_dir=config.implementation_artifacts_dir,
+                        run_base_head=config.run_base_head,
+                        merged_tips=config.merged_tips,
+                    )
+                    if config.integration_story_keys
+                    else stories
+                )
+                integration_due = not base_error
+        integration_batch = (
+            ReviewBatch(
+                batch_id=INTEGRATION_BATCH_ID,
+                title="Integration pass",
+                epic_num="",
+                stories=tuple(integration_stories),
+                primary_provider_idx=len(batches) % len(config.providers),
+            )
+            if integration_due
+            else None
+        )
         round_dir = out_dir / f"round-{round_num}"
-        batch_results, round_verdicts, round_findings = run_review_round(
+        batch_results, round_verdicts, round_findings, integration_report = run_review_round(
             batches=batches,
             config=config,
             head_sha=head_sha[:12],
@@ -1831,12 +2232,30 @@ def execute_batch_review(
             suite_status_note=suite_status_note,
             review_runner=review_runner,
             retry_delay_seconds=retry_delay_seconds,
+            integration_batch=integration_batch,
+            integration_base=integration_base,
         )
 
         after_snap = snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes)
         mutated, mut_reason = tree_mutated(before_snap, after_snap)
 
-        final_verdicts.update(round_verdicts)
+        batch_verdicts.update(round_verdicts)
+        if integration_report is not None:
+            integration_verdicts = integration_report.verdicts
+            integration_findings = list(integration_report.findings)
+            integration = {"ran": True, "ok": True, "reason": ""}
+        elif integration_batch is not None:
+            # The previous findings, if any, stay open: nothing proved them fixed.
+            integration = {
+                "ran": True,
+                "ok": False,
+                "reason": (
+                    f"integration pass failed in round {round_num}: no provider returned a valid "
+                    f"report (last rc={batch_results[INTEGRATION_BATCH_ID].get('rc')})"
+                ),
+            }
+        final_verdicts = combine_verdicts(batch_verdicts, integration_verdicts)
+        round_final = {k: final_verdicts[k] for k in round_verdicts}
         for s in round_stories:
             findings_by_story[s.key] = []
         for f in round_findings:
@@ -1847,11 +2266,13 @@ def execute_batch_review(
             "head": head_sha,
             "stories_reviewed": [s.key for s in round_stories],
             "batches": batch_results,
-            "approved": sorted(k for k, v in round_verdicts.items() if v.verdict == "APPROVED"),
-            "changes_requested": sorted(k for k, v in round_verdicts.items() if v.verdict == "CHANGES_REQUESTED"),
-            "blocked": sorted(k for k, v in round_verdicts.items() if v.verdict == "BLOCKED"),
-            "errored": sorted(k for k, v in round_verdicts.items() if v.verdict in ("ERROR", "MISSING")),
+            "approved": sorted(k for k, v in round_final.items() if v.verdict == "APPROVED"),
+            "changes_requested": sorted(k for k, v in round_final.items() if v.verdict == "CHANGES_REQUESTED"),
+            "blocked": sorted(k for k, v in round_final.items() if v.verdict == "BLOCKED"),
+            "errored": sorted(k for k, v in round_final.items() if v.verdict in ("ERROR", "MISSING")),
             "findings_count": len(round_findings),
+            "integration": dict(integration),
+            "integration_findings_count": len(integration_findings) if integration_report else 0,
             "tree_mutated": mutated,
             "tree_mutation_reason": mut_reason,
         }
@@ -1868,12 +2289,26 @@ def execute_batch_review(
 
         # Check if everything is clean and green!
         needs_suite_fix = suite_green is False
-        if not changes_keys and not blocked_keys and not errored_keys and not needs_suite_fix:
+        outside_keys = _outside_integration_keys(
+            integration_verdicts, integration_findings, config.story_keys
+        )
+        needs_outside_fix = any(
+            not set(f.involved_keys) & set(config.story_keys) for f in integration_findings
+        )
+        if (
+            not changes_keys
+            and not blocked_keys
+            and not errored_keys
+            and not needs_suite_fix
+            and not outside_keys
+            and integration["ok"]
+        ):
             print(f"batch_review: Round {round_num} — 100% APPROVED ({len(final_verdicts)} stories).", flush=True)
             break
 
         # Stop if auto-fix is disabled, we hit max_rounds, or nothing actionable for fix agent.
-        if not config.auto_fix or round_num >= max_rounds or (not changes_keys and not needs_suite_fix):
+        actionable = bool(changes_keys) or needs_suite_fix or needs_outside_fix
+        if not config.auto_fix or round_num >= max_rounds or not actionable:
             break
 
         # Run consolidated fix agent for CHANGES_REQUESTED stories (and/or red suite).
@@ -1882,7 +2317,7 @@ def execute_batch_review(
 
         actionable_findings = [
             f for k in changes_keys for f in findings_by_story.get(k, [])
-        ]
+        ] + integration_findings
         stories_needing_fix = [final_verdicts[k] for k in changes_keys]
         fix_prompt = build_batch_fix_prompt(
             repo_path=str(repo_path),
@@ -1996,24 +2431,41 @@ def execute_batch_review(
             )
 
         # Next round verifies every CHANGES_REQUESTED story PLUS any previously
-        # approved story whose changed files overlap the fix commit.
+        # approved story whose changed files overlap the fix commit. The overlap
+        # reads the batch verdict: a story that only the integration pass blocked
+        # can be lifted by the next pass, and its batch approval would be stale.
         fix_changed_set = set(fix_changed)
         overlap_keys = [
             s.key
             for s in stories
             if s.key not in changes_keys
-            and final_verdicts.get(s.key)
-            and final_verdicts[s.key].verdict == "APPROVED"
+            and batch_verdicts.get(s.key)
+            and batch_verdicts[s.key].verdict == "APPROVED"
             and (set(s.files_changed) & fix_changed_set)
         ]
-        # If the fix was purely for a red suite (0 changes_keys) and overlapped nothing,
-        # re-verify all stories whose files overlap or all stories if no file map matched.
+        # If the fix was purely for a red suite or for stories outside this run
+        # (0 changes_keys) and overlapped nothing, re-verify all stories whose files overlap or all stories if no file map matched.
         next_keys = sorted(set(changes_keys) | set(overlap_keys), key=_natural_key)
-        if not next_keys and needs_suite_fix:
+        if not next_keys:
             next_keys = [s.key for s in stories]
         pending_story_keys = next_keys
         prior_findings = actionable_findings
         fix_commit_range = f"{pre_fix_snap.head[:12]}..{post_fix_snap.head[:12]}"
+
+    # Fail closed on the integration pass. An earlier halt keeps its own reason.
+    if not halt_reason:
+        outside_keys = _outside_integration_keys(
+            integration_verdicts, integration_findings, config.story_keys
+        )
+        if not integration["ok"]:
+            halt_reason = str(integration["reason"])
+        elif outside_keys:
+            halt_reason = (
+                "integration pass has open findings only on stories outside this review: "
+                + ", ".join(outside_keys)
+            )
+        if halt_reason:
+            print(f"batch_review: FAIL-CLOSED: {halt_reason}", flush=True)
 
     # Categorize final verdicts.
     approved = sorted(k for k, v in final_verdicts.items() if v.verdict == "APPROVED")
@@ -2079,6 +2531,8 @@ def execute_batch_review(
         "rounds": rounds_log,
         "verdicts": {k: asdict(v) for k, v in sorted(final_verdicts.items(), key=lambda kv: _natural_key(kv[0]))},
         "open_findings": open_findings,
+        "integration": integration,
+        "integration_findings": [asdict(f) for f in integration_findings],
         "suite_green": suite_green,
         "suite_status": suite_status,
         "verified_head": verified_head,

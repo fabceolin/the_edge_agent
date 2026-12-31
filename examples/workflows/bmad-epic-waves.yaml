@@ -63,6 +63,10 @@ description: |
       false quando <=1): se true, roda um agente de fix consolidado para todos os achados
       verificados das stories `CHANGES_REQUESTED`, valida a suíte, commita e dispara a
       próxima rodada de verificação.
+    batch_review_integration_pass (bool, default true): quando a primeira rodada tem mais
+      de um lote, roda em paralelo mais um revisor read-only sobre `run_base_head..HEAD`,
+      só para defeitos ENTRE stories. Um achado reabre toda story citada. Se o passe
+      falhar em todos os providers, nenhuma story é promovida.
     batch_review_providers (list, opcional): lista de pools paralelos de review cross-model
       com balanceamento round-robin e fallback automático entre si. Aceita strings
       (`["claude", "codex"]`) ou dicts (`[{"harness":"claude","model":"claude-opus-5","workers":4}, ...]`).
@@ -176,6 +180,7 @@ state_schema:
   batch_review_max_parallel: int
   batch_review_max_rounds: int
   batch_review_auto_fix: bool
+  batch_review_integration_pass: bool  # default true: revisa o épico inteiro se houver mais de um lote
   batch_review_providers: list
   review_fallback_harness: str
   review_fallback_harness_command: str
@@ -1454,6 +1459,8 @@ nodes:
       batch_review_auto_fix = (
           (batch_review_max_rounds >= 2) if raw_br_autofix is None else bool(raw_br_autofix)
       )
+      raw_br_integration = state.get("batch_review_integration_pass")
+      batch_review_integration_pass = True if raw_br_integration is None else bool(raw_br_integration)
       batch_review_output_dir = str(state.get("batch_review_output_dir") or "").strip()
       if batch_review_output_dir and not os.path.isabs(batch_review_output_dir):
           batch_review_output_dir = os.path.realpath(os.path.join(repo_abs, batch_review_output_dir))
@@ -1473,6 +1480,7 @@ nodes:
               StoryReviewInput as _StoryReviewInput,
               compute_short_ids as _compute_short_ids,
               plan_review_batches as _plan_review_batches,
+              INTEGRATION_BATCH_ID as _INTEGRATION_BATCH_ID,
           )
           br_pools, br_fallbacks = _resolve_br_providers(
               review_harness=review_harness_raw,
@@ -1504,7 +1512,8 @@ nodes:
               f"batch review final com pools={[p.label() for p in br_pools]}"
               + (f", fallback={[p.label() for p in br_fallbacks]}" if br_fallbacks else "")
               + f", max_stories={batch_review_max_stories}, max_parallel={batch_review_max_parallel}, "
-              f"max_rounds={batch_review_max_rounds}, auto_fix={batch_review_auto_fix}, defer_tests={defer_tests}."
+              f"max_rounds={batch_review_max_rounds}, auto_fix={batch_review_auto_fix}, "
+              f"integration_pass={batch_review_integration_pass}, defer_tests={defer_tests}."
           )
       else:
           # Ciclos de review + política de handoff. A normalização real (incluindo o default
@@ -1665,6 +1674,7 @@ nodes:
           "batch_review_max_parallel": batch_review_max_parallel,
           "batch_review_max_rounds": batch_review_max_rounds,
           "batch_review_auto_fix": batch_review_auto_fix,
+          "batch_review_integration_pass": batch_review_integration_pass,
           "batch_review_output_dir": batch_review_output_dir,
           "graph_edges": edges, "graph_analysis": analysis,
           "external_blockers": external_blockers, "blocked_stories": sorted(blocked_all),
@@ -1699,6 +1709,9 @@ nodes:
               for _b in _preview_batches:
                   _prov_lbl = br_pools[_b.primary_provider_idx % len(br_pools)].label() if br_pools else f"{review_harness}:{review_model}"
                   print(f"  {_b.batch_id} [{_prov_lbl}]: {', '.join(s.key for s in _b.stories)}")
+              if batch_review_integration_pass and len(_preview_batches) > 1:
+                  _prov_lbl = br_pools[len(_preview_batches) % len(br_pools)].label()
+                  print(f"  {_INTEGRATION_BATCH_ID} [{_prov_lbl}]: defeitos entre as {len(keys)} stories")
           if auto_model:
               _dev_cmd_note = f" cmd={dev_harness_command}" if dev_harness_command != dev_harness else ""
               _rev_cmd_note = f" cmd={review_harness_command}" if review_harness_command != review_harness else ""
@@ -2426,6 +2439,8 @@ nodes:
       max_rounds = int(state.get("batch_review_max_rounds", 2))
       raw_autofix = state.get("batch_review_auto_fix")
       auto_fix = (max_rounds >= 2) if raw_autofix is None else bool(raw_autofix)
+      raw_integration = state.get("batch_review_integration_pass")
+      integration_pass = True if raw_integration is None else bool(raw_integration)
       timeout_s = int(state.get("batch_review_timeout", 1800))
 
       pools, fallbacks = resolve_review_providers(
@@ -2479,6 +2494,7 @@ nodes:
           extra_rules=str(state.get("batch_review_extra_rules") or ""),
           promote_approved=True,
           lock_owner=state.get("lock_owner") or "",
+          integration_pass=integration_pass,
       )
 
       res = execute_batch_review(cfg, epic_key=state.get("epic_key", "epic"))
