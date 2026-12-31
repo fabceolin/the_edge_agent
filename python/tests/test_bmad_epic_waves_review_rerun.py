@@ -13,6 +13,7 @@ from the_edge_agent.bmad_epic_waves_batch_review import BatchReviewConfig, Provi
 
 from test_bmad_epic_waves_batch_review import commit_file, git, make_report, run_node
 from test_bmad_epic_waves_integration_pass import (
+    SS,
     A,
     ALL_OK,
     B,
@@ -58,6 +59,7 @@ def write_meta(h: Harness, **overrides) -> dict:
         "story_keys": [A, B, C],
         "integration_open": [],
         "integration_pending": False,
+        "integration_head": "",
         **overrides,
     }
     h.out.mkdir(parents=True, exist_ok=True)
@@ -144,7 +146,10 @@ def test_run_persists_metadata(h: Harness) -> None:
     h.integration = lambda rnd, spec: (0, report(ALL_OK, finding(A, B)), "")
     h.run(max_rounds=1, run_base_head=h.base[:10])
     meta = read_meta(h.out)
-    assert set(meta) == {"base_head", "story_keys", "integration_open", "integration_pending"}
+    assert set(meta) == {
+        "base_head", "story_keys", "integration_open", "integration_pending", "integration_head"
+    }
+    assert meta["integration_head"] == git(h.repo, "rev-parse", "HEAD~1")  # before the promotion
     assert meta["base_head"] == h.base
     assert meta["story_keys"] == [A, B, C]
     assert [f["title"] for f in meta["integration_open"]] == ["Schema divergente"]
@@ -173,9 +178,16 @@ def test_fix_commit_that_no_pass_reviewed_is_pending(h: Harness) -> None:
     h.batch = lambda rnd, key: (
         make_report([(SHORT[key], "CHANGES_REQUESTED", 0, 1, 0, "x")]) if key == A else approve(key)
     )
-    h.fix_path = "_bmad-output/implementation-artifacts/sprint-status.yaml"
+    fix = h.fix
+
+    def leaves_a_dirty_file(*args):
+        result = fix(*args)
+        (h.repo / "leftover.py").write_text("x", encoding="utf-8")
+        return result
+
+    h.fix = leaves_a_dirty_file
     summary = h.run()
-    assert "modified" in summary["halt_reason"]
+    assert "uncommitted" in summary["halt_reason"]
     assert summary["integration"]["ok"] is True
     assert read_meta(h.out)["integration_pending"] is True
 
@@ -202,11 +214,61 @@ def test_failed_rerun_keeps_the_open_findings(h: Harness) -> None:
     assert read_meta(h.out) == old
 
 
-def test_metadata_of_another_base_is_replaced_with_a_warning(h: Harness, capsys) -> None:
-    write_meta(h, base_head="0" * 40, story_keys=["9-1-old"], integration_pending=True)
-    h.run()
+def test_settled_metadata_of_another_base_is_replaced_with_a_warning(h: Harness, capsys) -> None:
+    write_meta(h, base_head="0" * 40, story_keys=["9-1-old"])
+    summary = h.run()
     assert read_meta(h.out)["story_keys"] == [A, B, C]
+    assert Path(summary["report_path"]).parent == h.out
     assert "0" * 40 in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "state", [{"integration_open": [{"title": "x"}]}, {"integration_pending": True}]
+)
+def test_pending_metadata_of_another_base_is_left_untouched(h: Harness, capsys, state) -> None:
+    write_meta(h, base_head="0" * 40, story_keys=["9-1-old"], **state)
+    before = (h.out / META).read_bytes()
+    h.integration = lambda rnd, spec: (1, "", "429")
+    summary = h.run(max_rounds=1)
+    effective = h.out / h.base[:12]
+    assert (h.out / META).read_bytes() == before
+    assert read_meta(effective)["story_keys"] == [A, B, C]
+    assert Path(summary["report_path"]).parent == effective
+    assert Path(summary["summary_path"]).parent == effective
+    err = capsys.readouterr().err
+    assert str(effective) in err and "0" * 40 in err
+    args = mod.build_cli_parser().parse_args(rerun_args(summary["report_path"]))
+    assert Path(args.output_dir) == effective
+    # The next review of the new run continues it, and the first run stays pending.
+    h.integration = lambda rnd, spec: (0, report(ALL_OK), "")
+    assert mod.main(rerun_args(summary["report_path"])) == 0
+    assert len(h.passes) == 2
+    assert (h.out / META).read_bytes() == before
+
+
+def test_run_in_a_subdirectory_is_found_after_the_other_run_settles(h: Harness) -> None:
+    write_meta(h, base_head="0" * 40, story_keys=["9-1-old"], integration_pending=True)
+    h.integration = lambda rnd, spec: (1, "", "429")
+    h.run(max_rounds=1)
+    write_meta(h, base_head="0" * 40, story_keys=["9-1-old"])
+    h.integration = lambda rnd, spec: (0, report(ALL_OK), "")
+    h.passes.clear()
+    summary = h.run(story_keys=[A])
+    # Also without integration_story_keys, the pass covers the whole recorded run.
+    assert all(k in h.passes[0][2] for k in (A, B, C))
+    assert Path(summary["report_path"]).parent == h.out / h.base[:12]
+
+
+def test_old_command_keeps_its_verdict_after_a_second_run_in_the_same_directory(h: Harness) -> None:
+    h.integration = lambda rnd, spec: (0, report(ALL_OK, finding(A, B)), "")
+    h.run(max_rounds=1)
+    second_base = git(h.repo, "rev-parse", "HEAD")
+    commit_file(h.repo, "delta.py", "D = 1\n", "second run")
+    h.run(story_keys=[C], run_base_head=second_base, max_rounds=1)
+    h.passes.clear()
+    assert cli(h) == 1  # no --base-head, still the finding of the first run
+    assert len(h.passes) == 1
+    assert h.status()[A] == "review"
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +380,7 @@ def test_cli_forces_pass_while_integration_findings_are_open(h: Harness, capture
     assert len(h.passes) == 1
     # The rerun closed the pass, and the list of the run did not shrink.
     assert read_meta(h.out) == {
+        "integration_head": git(h.repo, "rev-parse", "HEAD~1"),
         "base_head": h.base,
         "story_keys": [A, B, C],
         "integration_open": [],
@@ -325,12 +388,137 @@ def test_cli_forces_pass_while_integration_findings_are_open(h: Harness, capture
     }
 
 
+def head(h: Harness) -> str:
+    return git(h.repo, "rev-parse", "HEAD")
+
+
 def test_cli_does_not_force_a_settled_pass(h: Harness, captured) -> None:
-    write_meta(h)
+    write_meta(h, integration_head=head(h))
     assert cli(h) == 0
     assert captured[0].integration_pass is True
     assert captured[0].integration_force is False
     assert h.passes == []
+
+
+def test_manual_commit_after_a_clean_pass_forces_a_new_one(h: Harness, captured) -> None:
+    write_meta(h, integration_head=head(h))
+    commit_file(h.repo, "beta.py", "B = 2\n", "manual change to another story")
+    h.integration = lambda rnd, spec: (0, report(ALL_OK, finding(A, B)), "")
+    assert cli(h) == 1
+    assert captured[0].integration_force is True
+    assert len(h.passes) == 1
+    assert h.status()[A] == "review"
+
+
+def test_sprint_status_commit_after_a_clean_pass_does_not_force_a_new_one(h: Harness) -> None:
+    write_meta(h, integration_head=head(h))
+    commit_file(h.repo, SS, (h.repo / SS).read_text() + "# touched\n", "chore(sprint)")
+    assert cli(h) == 0
+    assert h.passes == []
+
+
+@pytest.mark.parametrize("case", ["missing", "not_ancestor"])
+def test_rewritten_history_forces_the_pass(h: Harness, case: str) -> None:
+    old_head = "1" * 40
+    if case == "not_ancestor":
+        old_head = commit_file(h.repo, "x.py", "X = 1\n", "dropped")
+        git(h.repo, "reset", "--hard", "HEAD~1")
+    write_meta(h, integration_head=old_head)
+    assert cli(h) == 0
+    assert len(h.passes) == 1
+
+
+def test_run_of_one_story_never_forces_the_pass(h: Harness) -> None:
+    write_meta(h, story_keys=[A], integration_head=head(h))
+    commit_file(h.repo, "alpha.py", "A = 2\n", "manual change")
+    assert cli(h) == 0
+    assert h.passes == []
+
+
+def _one_fix(h: Harness):
+    return lambda rnd, key: (
+        make_report([(SHORT[key], "CHANGES_REQUESTED", 0, 1, 0, "x")]) if rnd == 1 else approve(key)
+    )
+
+
+def test_fix_commit_in_a_one_batch_rerun_makes_the_pass_due(h: Harness) -> None:
+    write_meta(h, integration_head=head(h))
+    h.batch = _one_fix(h)
+    h.integration = lambda rnd, spec: (0, report(ALL_OK, finding(A, B)), "")
+    assert cli(h, "--max-rounds", "2") == 1
+    assert [rnd for rnd, _, _ in h.passes] == [2]
+    assert h.status()[A] == "review"
+
+
+def test_fix_commit_in_a_run_whose_pass_was_never_due_does_not_start_one(h: Harness) -> None:
+    h.batch = lambda rnd, key: make_report(
+        [(SHORT[k], "CHANGES_REQUESTED" if rnd == 1 else "APPROVED", 0, 2 - rnd, 0, "x") for k in h.keys]
+    )
+    summary = h.run(max_stories_per_batch=4)
+    assert len(summary["fix_commits"]) == 1
+    assert h.passes == []
+    assert summary["promoted_done"] == [A, B, C]
+
+
+def test_disabled_pass_over_changed_code_warns_and_becomes_pending(h: Harness, capsys) -> None:
+    write_meta(h, integration_head=head(h))
+    commit_file(h.repo, "beta.py", "B = 2\n", "manual change")
+    assert cli(h, "--no-integration-pass") == 0
+    assert "integration pass" in capsys.readouterr().err
+    assert read_meta(h.out)["integration_pending"] is True
+
+
+@pytest.mark.parametrize("extra", [(), ("--base-head",)])
+def test_cli_finds_the_pending_run_in_the_default_root(h: Harness, captured, extra) -> None:
+    h.out = mod.default_review_output_dir(h.repo, "epics-all", h.base)
+    write_meta(h, integration_pending=True)
+    assert cli(h, *extra, *([h.base] if extra else []), out=False) == 0
+    cfg = captured[0]
+    assert (Path(cfg.output_dir), cfg.run_base_head) == (h.out, h.base)
+    assert cfg.integration_story_keys == [A, B, C]
+    assert len(h.passes) == 1
+
+
+def test_cli_rejects_another_base_for_a_run_in_the_default_root(h: Harness, capsys) -> None:
+    h.out = mod.default_review_output_dir(h.repo, "epics-all", h.base)
+    write_meta(h, integration_pending=True)
+    other = git(h.repo, "rev-parse", "HEAD~1")
+    assert cli(h, "--base-head", other, out=False) == 2
+    err = capsys.readouterr().err
+    assert h.base in err and other in err
+    assert h.status()[A] == "review"
+
+
+def test_cli_with_several_runs_in_the_default_root_does_not_choose(h: Harness, capsys) -> None:
+    dirs = [mod.default_review_output_dir(h.repo, "epic-111", b) for b in (h.base, head(h))]
+    for h.out, base in zip(dirs, (h.base, head(h))):
+        write_meta(h, base_head=base)
+    assert cli(h, out=False) == 2
+    err = capsys.readouterr().err
+    assert all(str(d) in err for d in dirs) and "--output-dir" in err
+    assert h.batches == []
+
+
+def test_corrupt_file_in_the_default_root_is_an_error(h: Harness, capsys) -> None:
+    path = mod.default_review_output_dir(h.repo, "epic-9", h.base) / META
+    path.parent.mkdir(parents=True)
+    path.write_text("{", encoding="utf-8")
+    assert cli(h, out=False) == 2
+    assert str(path) in capsys.readouterr().err
+    assert h.batches == []
+
+
+@pytest.mark.parametrize("out", [True, False])
+@pytest.mark.parametrize("stories, runs", [(A, False), (f"{A},{B}", True)])
+def test_cli_warns_when_no_recorded_run_is_found(
+    h: Harness, capsys, out: bool, stories: str, runs: bool
+) -> None:
+    h.integration = lambda rnd, spec: (0, report({A: "APPROVED", B: "APPROVED"}), "")
+    assert cli(h, "--base-head", h.base, stories=stories, out=out) == 0
+    err = capsys.readouterr().err
+    assert "no recorded run" in err
+    assert ("will not run" in err) is not runs
+    assert len(h.passes) == int(runs)
 
 
 def test_cli_without_base_or_metadata_warns_and_still_promotes(h: Harness, capsys) -> None:
@@ -358,6 +546,7 @@ def test_pending_pass_without_any_base_promotes_nothing(h: Harness) -> None:
         {"story_keys": [1]},
         {"integration_open": ["x"]},
         {"integration_pending": "false"},
+        {"integration_head": None},
     ],
 )
 def test_corrupt_metadata_is_an_error(h: Harness, capsys, content) -> None:

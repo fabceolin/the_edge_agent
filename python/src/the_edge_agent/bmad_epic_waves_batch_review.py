@@ -2020,6 +2020,30 @@ def _pass_is_pending(metadata: Mapping[str, Any]) -> bool:
     return bool(metadata["integration_pending"] or metadata["integration_open"])
 
 
+def integration_pass_is_due(
+    repo: str | Path, metadata: Mapping[str, Any], sprint_status_path: str
+) -> bool:
+    """Tell whether a recorded run needs the integration pass again.
+
+    It does when the last pass is pending, or when code changed after the HEAD
+    that the last valid pass reviewed. The sprint-status file does not count: the
+    promotion commits it. A run of one story, or one whose pass was never due,
+    does not need it.
+    """
+    if len(metadata["story_keys"]) < 2:
+        return False
+    if _pass_is_pending(metadata):
+        return True
+    reviewed = metadata["integration_head"]
+    if not reviewed:
+        return False
+    if not is_ancestor(repo, reviewed):
+        return True
+    diff = _git(repo, "diff", "--no-renames", "--name-only", "-z", reviewed, "HEAD")
+    changed = {f for f in diff.stdout.split("\0") if f}
+    return diff.returncode != 0 or bool(changed - {os.path.normpath(sprint_status_path)})
+
+
 def load_run_metadata(path: Path) -> dict | None:
     """Read the metadata of a review run, or ``None`` when the file does not exist.
 
@@ -2040,10 +2064,37 @@ def load_run_metadata(path: Path) -> dict | None:
         and isinstance(meta.get("integration_open"), list)
         and all(isinstance(f, dict) for f in meta["integration_open"])
         and isinstance(meta.get("integration_pending"), bool)
+        and isinstance(meta.get("integration_head"), str)
     )
     if not valid:
         raise ValueError(f"corrupt review metadata {path}: missing key or wrong type")
     return meta
+
+
+def _select_run_dir(out_dir: Path, base_head: str) -> tuple[Path, dict | None]:
+    """Return the effective directory of a run and the metadata that it continues.
+
+    A pending run of another base keeps its directory, and this run gets its own
+    subdirectory. A settled one is replaced.
+    """
+    path = out_dir / RUN_METADATA_NAME
+    previous = load_run_metadata(path)
+    if not previous or not base_head or previous["base_head"] in ("", base_head):
+        return out_dir, previous
+    run_dir = out_dir / _safe_ref_component(base_head[:12])
+    recorded = load_run_metadata(run_dir / RUN_METADATA_NAME)
+    if recorded:
+        return run_dir, recorded
+    owner = f"batch_review: WARNING: {path} belongs to a run with another base ({previous['base_head']})"
+    if not _pass_is_pending(previous):
+        print(f"{owner}; replacing it", file=sys.stderr, flush=True)
+        return out_dir, None
+    print(
+        f"{owner} whose integration pass is still pending; this run writes to {run_dir}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return run_dir, None
 
 
 _SECRET_NAME = (
@@ -2296,7 +2347,6 @@ def execute_batch_review(
     else:
         safe_epic = re.sub(r"[^A-Za-z0-9._-]+", "-", str(epic_key or "batch-review"))
         out_dir = Path(tempfile.gettempdir()) / "tea-epic-waves" / f"batch-review-{safe_epic}"
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     # If the user explicitly placed output_dir inside repo_path, exclude it
     # from working-tree mutation checks so writing reports does not trip fail-closed.
@@ -2308,17 +2358,11 @@ def execute_batch_review(
         ignore_prefixes = ()
 
     # The temporary directory is shared by unrelated runs, so it has no previous run.
+    previous = None
+    if config.output_dir or base_head:
+        out_dir, previous = _select_run_dir(out_dir, base_head)
+    out_dir.mkdir(parents=True, exist_ok=True)
     metadata_path = out_dir / RUN_METADATA_NAME
-    previous = load_run_metadata(metadata_path) if config.output_dir or base_head else None
-    if previous and base_head and previous["base_head"] not in ("", base_head):
-        print(
-            f"batch_review: {metadata_path} belongs to a run with another base "
-            f"({previous['base_head']}); replacing it"
-            + (" although its integration pass is still pending" if _pass_is_pending(previous) else ""),
-            file=sys.stderr,
-            flush=True,
-        )
-        previous = None
 
     stories = discover_story_review_inputs(
         repo_path,
@@ -2340,7 +2384,6 @@ def execute_batch_review(
     integration = {"ran": False, "ok": True, "reason": "integration pass is disabled"}
     integration_stories: list[StoryReviewInput] = []
     integration_base = ""
-    integration_head = ""  # HEAD that the last valid pass reviewed
     findings_by_story: dict[str, list[ReviewFinding]] = {}
     fix_commits: list[str] = []
     halt_reason = ""
@@ -2349,34 +2392,6 @@ def execute_batch_review(
     suite_failure_output = ""
     suite_status_note = ""
 
-    # Decided once: each later round follows a fix commit, so the pass repeats.
-    round_one_batches = plan_review_batches(
-        stories,
-        max_stories=config.max_stories_per_batch,
-        num_providers=len(config.providers),
-    )
-    integration_wanted = config.integration_pass and (
-        len(round_one_batches) > 1 or config.integration_force
-    )
-    integration_due = False
-    if integration_wanted:
-        # Resolved once: a symbolic base must not move with the fix commits.
-        integration_base, base_error = _resolve_integration_base(repo_path, config.run_base_head)
-        integration.update(ok=not base_error, reason=base_error)
-        # Always includes story_keys: no pending story may skip the pass.
-        integration_stories = discover_story_review_inputs(
-            repo_path,
-            list(dict.fromkeys([*config.integration_story_keys, *config.story_keys])),
-            implementation_artifacts_dir=config.implementation_artifacts_dir,
-            run_base_head=config.run_base_head,
-            merged_tips=config.merged_tips,
-        )
-        integration_due = not base_error
-    elif config.integration_pass:
-        integration["reason"] = "a single batch already reviewed every story"
-
-    # Written before any review: if this process dies, a rerun still knows that
-    # the pass was due. The end of the run settles it.
     metadata = {
         "base_head": base_head or (previous["base_head"] if previous else ""),
         "story_keys": list(
@@ -2389,8 +2404,28 @@ def execute_batch_review(
             )
         ),
         "integration_open": previous["integration_open"] if previous else [],
-        "integration_pending": integration_wanted or bool(previous and _pass_is_pending(previous)),
+        "integration_pending": bool(previous and _pass_is_pending(previous)),
+        "integration_head": previous["integration_head"] if previous else "",
     }
+    round_one_batches = plan_review_batches(
+        stories,
+        max_stories=config.max_stories_per_batch,
+        num_providers=len(config.providers),
+    )
+    # Holds for every round. Otherwise each round asks integration_pass_is_due.
+    integration_forced = config.integration_pass and (
+        len(round_one_batches) > 1 or config.integration_force
+    )
+    if config.integration_pass:
+        integration["reason"] = "a single batch already reviewed every story"
+
+    # Written before any review: if this process dies, a rerun still knows that
+    # the pass was due. The end of the run settles it.
+    metadata["integration_pending"] = (
+        metadata["integration_pending"]
+        or integration_forced
+        or integration_pass_is_due(repo_path, metadata, config.sprint_status_path)
+    )
     _write_json_atomic(metadata_path, metadata)
 
     # When tests were deferred during waves, measure the merged tree upfront so
@@ -2432,6 +2467,24 @@ def execute_batch_review(
             max_stories=config.max_stories_per_batch,
             num_providers=len(config.providers),
         )
+        integration_due = config.integration_pass and (
+            integration_forced
+            or integration_pass_is_due(repo_path, metadata, config.sprint_status_path)
+        )
+        if integration_due and not integration_stories:
+            # Resolved once: a symbolic base must not move with the fix commits.
+            integration_base, base_error = _resolve_integration_base(
+                repo_path, config.run_base_head
+            )
+            integration.update(ok=not base_error, reason=base_error)
+            # The whole run, with story_keys: no pending story may skip the pass.
+            integration_stories = discover_story_review_inputs(
+                repo_path,
+                metadata["story_keys"],
+                implementation_artifacts_dir=config.implementation_artifacts_dir,
+                run_base_head=config.run_base_head,
+                merged_tips=config.merged_tips,
+            )
         integration_batch = (
             ReviewBatch(
                 batch_id=INTEGRATION_BATCH_ID,
@@ -2440,7 +2493,7 @@ def execute_batch_review(
                 stories=tuple(integration_stories),
                 primary_provider_idx=len(batches) % len(config.providers),
             )
-            if integration_due
+            if integration_due and integration_base
             else None
         )
         round_dir = out_dir / f"round-{round_num}"
@@ -2473,9 +2526,17 @@ def execute_batch_review(
             integration_verdicts = integration_report.verdicts
             integration_findings = list(integration_report.findings)
             integration = {"ran": True, "ok": True, "reason": ""}
-            integration_head = "" if mutated else head_sha
+            metadata["integration_open"] = [asdict(f) for f in integration_findings]
+            metadata["integration_pending"] = (
+                mutated
+                or bool(integration_findings)
+                or any(v.verdict != "APPROVED" for v in integration_verdicts.values())
+            )
+            if not mutated:
+                metadata["integration_head"] = head_sha
         elif integration_batch is not None:
             # The previous findings, if any, stay open: nothing proved them fixed.
+            metadata["integration_pending"] = True
             failed = batch_results[INTEGRATION_BATCH_ID]
             integration = {
                 "ran": True,
@@ -2714,19 +2775,11 @@ def execute_batch_review(
         for f in findings_by_story.get(k, [])
     ]
 
-    # Computed before the promotion commit, which moves HEAD. A fix commit that no
-    # pass reviewed leaves the pass pending.
-    if integration_verdicts:
-        metadata["integration_open"] = [asdict(f) for f in integration_findings]
-    if integration_wanted:
-        integration_settled = (
-            integration["ok"]
-            and not integration_findings
-            and all(v.verdict == "APPROVED" for v in integration_verdicts.values())
-            and integration_head == _git_out(repo_path, "rev-parse", "HEAD")
-        )
-    else:
-        integration_settled = not metadata["integration_pending"]
+    # A commit that no pass reviewed, for example of a fix agent that halted the
+    # run, leaves the pass pending.
+    metadata["integration_pending"] = metadata["integration_pending"] or integration_pass_is_due(
+        repo_path, metadata, config.sprint_status_path
+    )
 
     # Promote approved stories ONLY when no fail-closed halt occurred and any
     # executed suite check passed.
@@ -2792,7 +2845,6 @@ def execute_batch_review(
             else ""
         ),
     }
-    metadata["integration_pending"] = not integration_settled
     _write_json_atomic(metadata_path, metadata)
 
     report_path = out_dir / "batch-review-report.md"
@@ -2878,16 +2930,15 @@ def _parse_provider_list(text: str) -> list[str | dict]:
         raise ValueError(f"invalid JSON provider list: {exc}") from exc
 
 
-def _find_run_output_dir(repo: Path, base_head: str, story_keys: Sequence[str]) -> Path:
-    """Find the default directory of the run that merged these stories.
+def _find_recorded_run(repo: Path, story_keys: Sequence[str]) -> Path | None:
+    """Find the directory of the recorded run of these stories in the default root.
 
-    The CLI does not know the epic key of the workflow run, for example
-    ``epics-all``. The base and the stories identify the run.
+    The search covers every base and epic key: the CLI does not know them, and to
+    miss a pending run would promote a story without its integration verdict.
     """
-    pattern = f"*/{base_head[:12]}/{RUN_METADATA_NAME}"
     found = [
         path.parent
-        for path in sorted(_review_output_root(repo).glob(pattern))
+        for path in sorted(_review_output_root(repo).glob(f"*/*/{RUN_METADATA_NAME}"))
         if set(story_keys) & set((load_run_metadata(path) or {}).get("story_keys", []))
     ]
     if len(found) > 1:
@@ -2895,11 +2946,7 @@ def _find_run_output_dir(repo: Path, base_head: str, story_keys: Sequence[str]) 
             "more than one review run matches these stories; choose one with --output-dir: "
             + ", ".join(map(str, found))
         )
-    if found:
-        return found[0]
-    epics = sorted({_epic_prefix(k) for k in story_keys}, key=_natural_key)
-    epic_key = ("epic-" if len(epics) == 1 else "epics-") + "-".join(epics)
-    return default_review_output_dir(repo, epic_key, base_head)
+    return found[0] if found else None
 
 
 def _resolve_cli_run(
@@ -2911,12 +2958,13 @@ def _resolve_cli_run(
         base = branch_tip(repo, base) or ""
         if not base:
             raise ValueError(f"--base-head {base_arg!r} is not a commit of {repo}")
-    if output_arg:
-        out_dir = (repo / output_arg).resolve()
-    elif base:
-        out_dir = _find_run_output_dir(repo, base, story_keys)
-    else:
-        return "", "", None
+    out_dir = (repo / output_arg).resolve() if output_arg else _find_recorded_run(repo, story_keys)
+    if out_dir is None:
+        if not base:
+            return "", "", None
+        epics = sorted({_epic_prefix(k) for k in story_keys}, key=_natural_key)
+        epic_key = ("epic-" if len(epics) == 1 else "epics-") + "-".join(epics)
+        out_dir = default_review_output_dir(repo, epic_key, base)
     path = out_dir / RUN_METADATA_NAME
     metadata = load_run_metadata(path)
     recorded = metadata["base_head"] if metadata else ""
@@ -2961,22 +3009,35 @@ def _cli_config(args: argparse.Namespace) -> BatchReviewConfig:
     base_head, output_dir, metadata = _resolve_cli_run(
         repo, args.base_head, args.output_dir, story_keys
     )
-    pass_pending = bool(metadata and _pass_is_pending(metadata))
+    pass_due = bool(metadata) and integration_pass_is_due(
+        repo,
+        {**metadata, "story_keys": list(dict.fromkeys([*metadata["story_keys"], *story_keys]))},
+        args.sprint_status,
+    )
     integration_pass = not args.no_integration_pass
-    if not integration_pass:
-        if pass_pending:
-            print(
-                "batch_review: WARNING: the integration pass of this run is still pending, and "
-                "--no-integration-pass skips it",
-                file=sys.stderr,
-            )
-    elif not base_head and not pass_pending:
-        integration_pass = False
-        print(
-            "batch_review: WARNING: the integration pass does not run: no --base-head and no "
-            "base in the run metadata",
-            file=sys.stderr,
+    warning = ""
+    if metadata is None:
+        warning = f"no recorded run was found for these stories in {output_dir or 'the default directory'}"
+        batches = plan_review_batches(
+            discover_story_review_inputs(repo, story_keys, args.impl_dir, base_head),
+            max_stories=args.max_stories,
         )
+        if (
+            not integration_pass
+            or len(batches) < 2
+            or _resolve_integration_base(repo, base_head)[1]
+        ):
+            warning += "; the integration pass will not run"
+    elif pass_due and not integration_pass:
+        warning = (
+            "the integration pass of this run is still pending, and --no-integration-pass skips it"
+        )
+    elif integration_pass and not base_head and not pass_due:
+        warning = "the integration pass will not run: no --base-head and no base in the run metadata"
+    if warning:
+        print(f"batch_review: WARNING: {warning}", file=sys.stderr)
+    # Without a base the pass can only fail. Let it fail when a recorded run needs it.
+    integration_pass = integration_pass and (bool(base_head) or pass_due)
 
     pools, fallbacks = resolve_review_providers(
         review_harness=args.review_harness,
@@ -3018,7 +3079,7 @@ def _cli_config(args: argparse.Namespace) -> BatchReviewConfig:
         extra_rules=args.extra_rules,
         promote_approved=not args.no_promote,
         integration_pass=integration_pass,
-        integration_force=pass_pending,
+        integration_force=pass_due,
         integration_story_keys=list(metadata["story_keys"]) if metadata else [],
     )
 
