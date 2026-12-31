@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -78,6 +79,45 @@ def preserve_resolution_head(
         if result.returncode == 0:
             refs[key] = ref.removeprefix("refs/heads/")
     return refs
+
+
+def snapshot_uncommitted(worktree: str | Path, message: str) -> str:
+    """Return a commit with HEAD plus every uncommitted file, or HEAD when there is none.
+
+    Untracked files are included, ignored files are not. A temporary index receives the
+    files by name, so the index, the files and the branch of the worktree do not change.
+    The caller must anchor the commit in a ref. Raises ``RuntimeError`` on any failure,
+    because the caller is about to discard these files.
+    """
+
+    def run(*args: str, stdin: bytes | None = None, env: dict | None = None) -> bytes:
+        # Bytes: a file name can have any encoding.
+        proc = subprocess.run(
+            ["git", *args], cwd=worktree, input=stdin, capture_output=True, env=env, check=False
+        )
+        if proc.returncode != 0:
+            reason = proc.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"git {args[0]} failed in {worktree}: {reason}")
+        return proc.stdout
+
+    # Both lists below must be relative to the same directory.
+    worktree = os.fsdecode(run("rev-parse", "--show-toplevel").rstrip(b"\n"))
+    head = run("rev-parse", "HEAD").decode().strip()
+    listed = run("diff", "--name-only", "--no-renames", "-z", "HEAD")
+    listed += run("ls-files", "--others", "--exclude-standard", "-z")
+    # A name with a final slash is a nested repository. `git clean -fd` keeps it.
+    names = [n for n in listed.split(b"\0") if n and not n.endswith(b"/")]
+    if not names:
+        return head
+    with tempfile.TemporaryDirectory(prefix="tea-snapshot-") as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        run("read-tree", "HEAD", env=env)
+        run(
+            "update-index", "--add", "--remove", "--replace", "-z", "--stdin",
+            stdin=b"\0".join(names) + b"\0", env=env,
+        )
+        tree = run("write-tree", env=env).decode().strip()
+    return run("commit-tree", tree, "-p", head, "-m", message).decode().strip()
 
 
 # ---------------------------------------------------------------------------

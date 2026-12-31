@@ -184,7 +184,7 @@ def test_dependency_blocked_story_is_never_promoted_as_an_independent_retry(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(
-        "the_edge_agent.bmad_epic_waves_git.branch_tip", lambda *_args: None
+        "the_edge_agent.bmad_epic_waves_git.snapshot_uncommitted", lambda *_args: "a" * 40
     )
     wave_state = {
         "dot_path": str(dot_path),
