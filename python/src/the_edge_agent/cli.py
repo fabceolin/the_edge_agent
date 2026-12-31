@@ -1492,14 +1492,13 @@ def run(
                 )
 
                 while not scheduler.finished:
-                    # A node without a command fails here and frees its slot, so
-                    # sleep only when every started node has a window.
-                    launch_failed = False
-                    for node_id in scheduler.start_ready():
+                    # One node at a time: a node without a command fails at launch,
+                    # and the policy must apply before the next node starts.
+                    while started := scheduler.start_ready(limit=1):
+                        node_id = started[0]
                         if not launch_node(node_id, *positions[node_id]):
                             scheduler.record(node_id, False)
-                            launch_failed = True
-                    if not launch_failed:
+                    if active_windows:
                         time.sleep(DOT_POLL_INTERVAL)
                         for node_id, success in poll_windows():
                             scheduler.record(node_id, success)

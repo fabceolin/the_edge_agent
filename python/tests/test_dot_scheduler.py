@@ -135,3 +135,17 @@ def test_random_dags_respect_order_capacity_and_terminate(data):
     assert s.finished
     not_started = s.not_started()
     assert sorted(run + blocked + not_started) == sorted(nodes)
+
+
+def test_start_ready_limit_leaves_the_other_ready_nodes_unstarted():
+    s = make("stop")
+    assert s.start_ready(limit=1) == ["A"]
+    s.record("A", False)
+    assert s.start_ready(limit=1) == [] and s.finished
+    assert s.not_started() == ["B", "C", "D"]
+
+
+def test_start_ready_limit_does_not_exceed_the_free_slots():
+    s = make(max_parallel=1)
+    assert s.start_ready(limit=2) == ["A"]
+    assert s.start_ready(limit=2) == []

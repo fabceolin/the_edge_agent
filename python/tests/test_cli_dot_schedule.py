@@ -172,6 +172,22 @@ def test_ready_node_without_command_fails_and_prunes(dot_run):
 
 
 @needs_tmux
+def test_ready_stop_starts_nothing_after_node_without_command(dot_run):
+    result = dot_run.run(
+        ['A [label="A" shape=box];', dot_run.node("B"), dot_run.node("C"), "A -> C;"],
+        "--dot-schedule",
+        "ready",
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Failed: A (No command)" in result.output
+    assert dot_run.events == []
+    assert "Starting: B" not in result.output
+    assert "Not started: B [id=B]" in result.output
+    assert "Not started: C [id=C]" in result.output
+
+
+@needs_tmux
 def test_ready_detects_finish_of_prefix_named_window(dot_run):
     # The windows are s_1_0 .. s_1_10, and "s_1_1" is a prefix of "s_1_10".
     nodes = [dot_run.node(f"n{i}", label="s") for i in range(1, 11)]

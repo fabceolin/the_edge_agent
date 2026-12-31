@@ -50,9 +50,11 @@ class ReadyScheduler:
             node: "resume-skipped" for node in self._order if node in skipped
         }
 
-    def start_ready(self) -> list[str]:
-        """Return the nodes to launch now and mark them active."""
+    def start_ready(self, limit: int | None = None) -> list[str]:
+        """Return the nodes to launch now, at most ``limit``, and mark them active."""
         free = self._max_parallel - len(self._active)
+        if limit is not None:
+            free = min(free, limit)
         started = self._ready()[:free]
         self._active.update(started)
         return started
