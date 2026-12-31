@@ -65,3 +65,13 @@ def test_migration_table_covers_every_js_argument() -> None:
     first_cells = " ".join(row.split("|")[1] for row in rows)
     missing = [name for name in JS_ARGUMENTS if f"`{name}`" not in first_cells]
     assert not missing
+
+
+def test_documented_exit_flag_matches_the_cli_and_the_workflow() -> None:
+    from the_edge_agent.cli import check_fail_on_state, parse_fail_on_state
+    from test_bmad_epic_waves_batch_review import run_node
+
+    conditions = parse_fail_on_state(["final_status=incomplete"])
+    assert check_fail_on_state(run_node("bmad-epic-waves", "summary", {}), conditions)
+    for doc in (SKILL, ROOT / "docs" / "guides" / "bmad-epic-waves-batch-review.md"):
+        assert "--fail-on-state 'final_status=incomplete'" in doc.read_text(encoding="utf-8")

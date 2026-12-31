@@ -63,7 +63,7 @@ prep_lock ──► prep_reconcile ──► prep_commit ──► (solta)
                                                     │
                               run_waves: cada story pega e solta o lock no seu merge
                                                     │
-integrate_lock ──► merge_worktrees ──► resolve_conflicts ──► verify_resolution
+integrate_lock ──► merge_worktrees ──► (com pendência) resolve_conflicts ──► verify_resolution
                    ──► migration_dag ──► mark_done ──► verify_epic ──► retro ──► summary (solta)
 ```
 
@@ -89,6 +89,7 @@ o que cobre os dois nós que são agentes LLM mexendo na árvore principal
 | `wrong_branch` | 1 | HEAD do repo não está no target | Alguém trocou de branch no meio |
 | `missing_branch` | 1 | `story/<key>` não existe | O ciclo morreu antes de commitar |
 | `branch_not_integrated` | 1 | `prepare` recusou reciclar branch com commits não integrados | Trabalho de rodada anterior preservado; decidir o que fazer com ele |
+| `worktree_not_reusable` | 1 | `prepare` recusou apagar uma worktree com arquivos não commitados, ou um caminho que não é worktree | Commitar os arquivos nela, ou removê-la à mão. O `notes` tem o caminho e a lista |
 | `worktree_failed` | 1 | `git worktree add` falhou | Ver `notes` |
 | `lock_timeout` | 3 | Não conseguiu a vez na fila dentro de `lock_wait_seconds` | Operacional, não defeito do código |
 | `orphan_stash` | 4 | Stash órfão no repo principal | `git stash list` **antes** de qualquer coisa |

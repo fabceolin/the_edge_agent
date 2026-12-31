@@ -61,6 +61,14 @@ TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea TEA_SHELL_VERBOSE=1 \
   --input '{"arg":"epic-30","repo_path":"/caminho/absoluto/do/repo","review_fallback_harness":"claude"}'
 ```
 
+**O código de saída 0 não significa épico completo.** Leia o resumo: o título é "ÉPICO CONCLUÍDO" ou "EXECUÇÃO INCOMPLETA". Em um script, acrescente esta opção ao `tea run` para receber o código 1 em uma execução incompleta:
+
+```bash
+--fail-on-state 'final_status=incomplete'
+```
+
+Uma execução que para antes, por exemplo sem o lock, tem outro `final_status` e ainda sai com 0. Só `completed` significa épico completo.
+
 O fallback é opcional e não tem valor padrão. Sem ele, uma falha do único revisor deixa o lote com veredito `ERROR`.
 
 Formas de `arg`:
@@ -112,12 +120,30 @@ flowchart TD
 - Uma falha bloqueia só os descendentes da story. As outras continuam.
 - Com `auto_model` ligado, o workflow repete cada story que falhou uma vez, na rota de modelo seguinte. Uma story sem classificação, ou já na rota mais alta, não tem repetição.
 - As stories bloqueadas não voltam na mesma execução, mesmo quando a repetição resolve a falha. Elas rodam na próxima.
+- Antes da repetição, o workflow salva o trabalho da tentativa no branch `attempt/<key>/<sha>`, com os arquivos não commitados. Se não consegue salvar, ele não limpa a worktree nem repete a story. Arquivos ignorados pelo git não são salvos.
+- O resumo separa as stories que falharam, as bloqueadas por uma dependência e os conflitos de merge.
 - Com `stop_on_wave_failure: true`, nenhuma story nova começa depois da primeira falha. As ativas terminam.
+
+### Worktree de uma execução anterior
+
+| Estado da worktree | O que a nova execução faz |
+| --- | --- |
+| Limpa, com commits | Reaproveita. |
+| Com commits e arquivos não commitados | Não começa. |
+| Limpa, sem commits próprios | Recria. |
+| Sem commits próprios, com arquivos não commitados | Preserva. Só essa story e os descendentes param. |
+| Caminho com arquivos que não é uma worktree registrada, ou que o git não consegue ler | Preserva. Só essa story e os descendentes param. |
+
+Para continuar, commite os arquivos na worktree, ou remova a worktree à mão. Arquivos ignorados pelo git não contam: a recriação os apaga.
+
+### Conflito resolvido por agente
+
+Se a suíte falha depois da resolução, o workflow desfaz só essa resolução com `git reset --keep`. Esse comando mantém as suas edições em outros arquivos. Se o git recusa, nada é descartado, a execução para sem promover stories, e o resumo mostra como continuar.
 
 ### Rodadas do review
 
 1. As stories são agrupadas por épico, em lotes de no máximo `batch_review_max_stories`.
-2. Cada lote usa um provider. Uma falha, um timeout ou uma tabela incompleta aciona o próximo provider configurado.
+2. Cada lote usa um provider. Uma falha, um timeout, uma tabela incompleta ou um achado ilegível aciona o próximo provider configurado.
 3. Com stories `CHANGES_REQUESTED` ou suíte vermelha, um agente de correção commita as mudanças. Isso exige `batch_review_auto_fix` e uma rodada disponível.
 4. A rodada seguinte revê as stories reprovadas. Ela também revê as aprovadas que têm arquivos em comum com a correção.
 5. Só as stories `APPROVED` passam para `done`. Uma suíte vermelha ou uma interrupção impede toda promoção.
@@ -193,7 +219,20 @@ A CLI procura o registro que contém essas stories. Se houver mais de um, ela pe
 
 O código de saída é `0` com tudo aprovado, `1` com pendências e `2` com argumentos ou registro inválidos.
 
-Um lote já concluído é reaproveitado quando a repetição usa o mesmo diretório, a mesma rodada e o mesmo `HEAD`.
+Um lote é reaproveitado quando a repetição usa o mesmo diretório, a mesma rodada e o mesmo `HEAD`, e só se todas as condições valem:
+
+- todas as stories do lote estão `APPROVED`, sem achado `CRITICAL` ou `HIGH`;
+- a rodada terminou sem mudança no repositório.
+
+Um lote reprovado é revisado de novo. O passe de integração segue a mesma regra, e qualquer achado dele impede o reaproveitamento.
+
+Estes arquivos de `round-N/` guardam respostas que nenhum review reaproveita:
+
+| Arquivo | Motivo |
+| --- | --- |
+| `<lote>.rejected.md` | O repositório mudou durante a rodada. |
+| `<lote>.interrupted.md` | O processo terminou antes de conferir o repositório. |
+| `<lote>.unchecked.md` | A rodada ainda está ativa, ou foi interrompida. |
 
 ### Quando o passe é devido de novo
 
@@ -268,6 +307,7 @@ Em `per_story` com `review_handoff: "manual"`, o veredito é seu. Conclua o seu 
 - Código sem review entra no branch alvo durante a fase 1. Um defeito pode chegar a stories dependentes antes do review. Para épicos delicados, use `review_mode: "per_story"`.
 - Dois merges limpos podem quebrar juntos. A suíte final detecta o problema, mas não aponta a story culpada.
 - Se a causa da falha é geral, como um ambiente quebrado, continuar após a falha gasta mais modelo.
+- Duas execuções do mesmo número de épico em repositórios diferentes compartilham os caminhos temporários e a sessão do tmux. Não as rode ao mesmo tempo.
 - `only_wave: N` começa na onda N e roda também as seguintes. Para um subconjunto, use `story_keys`.
 
 ---
@@ -336,8 +376,10 @@ Acrescente estes campos à entrada:
 
 | Situação | Comportamento |
 | --- | --- |
-| Um revisor altera o repositório | O review para e não promove nenhuma story. Arquivos que já estavam sujos não contam. |
+| Um revisor altera o repositório | O review para e não promove nenhuma story. Nenhum relatório da rodada é reaproveitado. Arquivos que já estavam sujos não contam. |
 | Resposta incompleta ou contraditória | Uma story omitida vira `MISSING`. Um `APPROVED` com achado `CRITICAL` ou `HIGH` vira `CHANGES_REQUESTED`. |
+| Achado que o workflow não consegue ler | A resposta é inválida, e o próximo provider roda. O relatório cita a linha e o arquivo da resposta. |
+| `APPROVED` com achado `MEDIUM` | A story é promovida. O relatório lista o achado em "Achados que Não Bloquearam". |
 | Todos os providers de um lote falham | As stories do lote ficam com `ERROR` e em `review`. |
 | Passe de integração devido e sem resposta válida | O review para e não promove nenhuma story. |
 | Registro ilegível ou base inutilizável | O review para antes de revisar. Veja a seção 4. |

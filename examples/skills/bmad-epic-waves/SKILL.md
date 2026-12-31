@@ -48,8 +48,9 @@ nohup setsid env <command> > /absolute/path/run.log 2>&1 < /dev/null &
 
 - Keep the parent process alive. It starts the next stories and does the final merge, the review, and the closure.
 - Do not kill the parent when a shell call times out. A timeout of your shell is not a failure of the run.
-- The stories in `tmux` can continue without the parent. Check it with
-  `pgrep -af 'bmad-epic-waves.yaml|bmad_epic_waves_batch_review'`.
+- Check the parent process with `pgrep -af 'bmad-epic-waves.yaml|bmad_epic_waves_batch_review'`.
+- The stories in `tmux` can continue without the parent, and that command does not list them. Check them with
+  `pgrep -af 'bmad-story-cycle.yaml|bmad_epic_waves_integrate'` and `tmux list-windows -a`.
 - The log stays silent while the stories run. Use `tmux` to see their progress.
 
 Dry plan. It runs no story, but one model call infers the graph unless the input has `deps`:
@@ -108,14 +109,21 @@ repeat those edits yourself. Report progress, failures, conflicts, and blockers 
 
 1. Check that no process of the old run is active, including the stories in `tmux`.
 2. If stories are in `review`, repeat the review first. Without a report, use section 4 of the guide.
+   A run interrupted before its review has no record. Pass `--base-head <commit before the first merge>`:
+   without it, the integration pass does not run, and the stories can still become `done`.
 3. Run `git status` in each worktree of a `story/<key>` branch, and show uncommitted files to the user.
    A new run reuses a clean worktree that has commits, and refuses to start when such a worktree is dirty.
-   **It deletes a worktree without new commits, with its uncommitted files.**
+   It also keeps a worktree without new commits that has uncommitted files, or that git cannot read.
+   Then only that story and its descendants stop. To continue, commit the files there, or remove the
+   worktree by hand after the user agrees. Ignored files are not protected.
 4. Start the run again with the same `arg`. Another `arg` uses another directory, and the run refuses the old worktrees.
 
 ## After the run
 
 1. Read the final summary, `git status -sb`, the sprint status, and the remaining worktrees.
+   **Exit code 0 does not mean that the epic is complete.** Read `final_status`: only `completed` does.
+   For an exit code of 1 after an incomplete run, add `--fail-on-state 'final_status=incomplete'` to `tea run`.
+   A run that stops earlier, for example without the lock, has another `final_status` and still exits with 0.
 2. Report the integrated stories, the test result, the closed epics, and everything that stays open.
 3. If stories stay in `review`, read the report. Correct the findings and commit the corrections.
 4. Then run the command in the section "Repetir o Review" of the report. It reviews only the pending stories.
