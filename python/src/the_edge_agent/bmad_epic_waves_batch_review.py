@@ -1066,9 +1066,9 @@ def parse_batch_review_report(
 _INTEGRATION_VERDICTS = ("APPROVED", "CHANGES_REQUESTED", "BLOCKED")
 _INTEGRATION_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM")
 _FINDING_TEXT_KEYS = ("title", "location", "evidence", "impact", "fix")
-# Finds every opening of a JSON block, also in styles that the parser rejects, so
-# that a second block never goes unnoticed.
-_JSON_FENCE_RE = re.compile(r"\W*?(?:```|~~~)\s*json\b", re.I)
+# Finds an opening of a JSON block at any position in a line, also in styles that
+# the parser rejects, so that a second block never goes unnoticed.
+_JSON_FENCE_RE = re.compile(r"(?:```|~~~)\s*json", re.I)
 
 
 def _require(condition: bool, reason: str) -> None:
@@ -1091,16 +1091,26 @@ def _require_keys(value: Any, keys: Iterable[str], where: str) -> None:
 def _load_integration_json(markdown: str) -> Any:
     # Not splitlines(): a JSON string may hold other line separators, such as U+2028.
     lines = [line.strip() for line in markdown.split("\n")]
-    starts = [i for i, line in enumerate(lines) if _JSON_FENCE_RE.match(line)]
-    _require(len(starts) == 1, f"expected exactly one ```json block, found {len(starts)}")
-    body = lines[starts[0] + 1 :]
-    _require(lines[starts[0]] == "```json" and "```" in body, "malformed ```json block")
+    block: list[str] = []
+    outside = lines
+    if "```json" in lines:
+        start = lines.index("```json")
+        _require("```" in lines[start:], "the ```json block is not closed")
+        end = lines.index("```", start)
+        block, outside = lines[start + 1 : end], lines[:start] + lines[end + 1 :]
+    # A fence inside the block is text of a JSON string, so only the others count.
+    others = sum(len(_JSON_FENCE_RE.findall(line)) for line in outside)
+    found = others + (outside is not lines)
+    _require(found == 1, f"expected exactly one ```json block, found {found}")
+    _require(not others, "the ```json fence is not alone on its line")
     try:
-        return json.loads(
-            "\n".join(body[: body.index("```")]), object_pairs_hook=_unique_keys
-        )
+        data = json.loads("\n".join(block), object_pairs_hook=_unique_keys)
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
     except RecursionError:
         raise ValueError("the JSON is nested too deeply") from None
+    except UnicodeEncodeError:
+        raise ValueError("the JSON has text that cannot be encoded as UTF-8") from None
+    return data
 
 
 def parse_integration_report(
