@@ -186,6 +186,17 @@ class ParsedBatchReport:
     findings: tuple[ReviewFinding, ...]
     missing_keys: tuple[str, ...]
     warnings: tuple[str, ...] = ()
+    # Lines of the findings section that look like a finding and could not be read.
+    unread_findings: tuple[str, ...] = ()
+
+    @property
+    def is_valid(self) -> bool:
+        return self.table_found and not self.missing_keys and not self.unread_findings
+
+    @property
+    def is_clean(self) -> bool:
+        """Every story is approved. A finding that blocks a story already changed its verdict."""
+        return self.is_valid and all(v.verdict == "APPROVED" for v in self.verdicts.values())
 
 
 @dataclass
@@ -878,6 +889,26 @@ _FINDING_HEADING_RE = re.compile(
 )
 
 
+_FINDINGS_HEADER_RE = re.compile(
+    r"^##\s+(?:achados(?:\s+verificados\b|\s*:?\s*$)|verified\s+findings\b|findings\b)", re.I
+)
+_BRACKET_SEVERITY = r"[*_]*\[\s*[*_`]*(?:CRITICAL|HIGH|MEDIUM)[*_`]*\s*\]"
+# A finding in another style: any heading, list item or bold text that starts with a
+# severity in brackets, also after a number.
+_FINDING_LIKE_RE = re.compile(
+    rf"^(?:#{{1,6}}\s+|[-*+]\s+|\d+[.)]\s+)*{_BRACKET_SEVERITY}", re.I
+)
+# Headings of level 3 that are not findings: the "no finding" sentence, and the
+# labels of the prompt used as sub-headings inside a finding.
+_NO_FINDING_HEADING_RE = re.compile(
+    r"^###\s+[*_]*(?:nenhum\s+achado|sem\s+achados|no\s+(?:verified\s+)?findings?)\b", re.I
+)
+_FINDING_LABEL_HEADING_RE = re.compile(
+    r"^###\s+[*_]*(?:prova|evid[eê]ncia|impacto|corre[cç][aã]o|proof|evidence|impact|fix)\b", re.I
+)
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+
+
 def _clean_cell(cell: str) -> str:
     return cell.strip().strip("`").strip("*").strip()
 
@@ -916,7 +947,12 @@ def parse_batch_review_report(
     model: str = "",
     round_num: int = 1,
 ) -> ParsedBatchReport:
-    """Parse ``## Veredito por Story`` and ``## Achados Verificados`` fail-closed."""
+    """Parse ``## Veredito por Story`` and ``## Achados Verificados`` fail-closed.
+
+    A line of the findings section that looks like a finding, and that this parser
+    cannot assign to a story, goes to ``unread_findings`` and makes the report invalid.
+    Quoted code is not a finding.
+    """
     stories_by_key = {s.key.lower(): s for s in batch.stories}
     stories_by_short = {s.short_id.lower(): s for s in batch.stories}
 
@@ -931,6 +967,26 @@ def parse_batch_review_report(
 
     current_finding_header: tuple[str, StoryReviewInput, str, str] | None = None
     current_finding_body: list[str] = []
+    unread: list[str] = []
+    fence = ""  # the open code fence of the findings section
+    unread_in_fence: list[str] = []  # counts only if that fence never closes
+
+    def _close_findings() -> None:
+        """Without its closing fence, the rest of the section was not code."""
+        nonlocal fence
+        if fence:
+            unread.extend(unread_in_fence)
+        fence = ""
+        unread_in_fence.clear()
+
+    def _is_unread_finding(line: str, text: str) -> bool:
+        if _FINDING_LIKE_RE.match(text):
+            return True
+        if line.expandtabs(4).startswith("    "):
+            return False  # indented code
+        if not re.match(r"^###(?!#)", text) or _NO_FINDING_HEADING_RE.match(text):
+            return False
+        return not (current_finding_header and _FINDING_LABEL_HEADING_RE.match(text))
 
     def _flush_finding() -> None:
         nonlocal current_finding_header, current_finding_body
@@ -955,17 +1011,22 @@ def parse_batch_review_report(
         stripped = line.strip()
         if _VERDICT_HEADER_RE.match(stripped):
             _flush_finding()
+            _close_findings()
             table_found = True
             in_verdict_section = True
             in_findings_section = False
             continue
-        if re.match(r"^##\s+(?:achados\s+verificados|verified\s+findings|findings)\b", stripped, re.I):
+        if _FINDINGS_HEADER_RE.match(stripped):
             _flush_finding()
+            _close_findings()
             in_verdict_section = False
             in_findings_section = True
             continue
-        if stripped.startswith("## "):
+        if stripped.startswith("## ") and not (
+            in_findings_section and (fence or _FINDING_LIKE_RE.match(stripped))
+        ):
             _flush_finding()
+            _close_findings()
             in_verdict_section = False
             in_findings_section = False
             continue
@@ -1020,14 +1081,33 @@ def parse_batch_review_report(
                 if story is None and len(batch.stories) == 1:
                     story = batch.stories[0]
                 if story is not None:
+                    # A finding is never lost: it counts also inside a fence, which was
+                    # then left open by the text before it.
+                    fence = ""
                     current_finding_header = (sev, story, title, loc)
                     current_finding_body = []
                 else:
                     warnings.append(f"finding heading references unknown story {story_tok!r}")
-            elif current_finding_header is not None:
+                    (unread_in_fence if fence else unread).append(stripped)
+                continue
+            mark = _FENCE_RE.match(stripped)
+            if fence:
+                closes = mark and mark[1].startswith(fence) and not mark[2].strip()
+                if closes:
+                    fence = ""
+                    unread_in_fence.clear()
+                elif _is_unread_finding(line, stripped):
+                    unread_in_fence.append(stripped)
+            elif mark:
+                fence = mark[1]
+            elif _is_unread_finding(line, stripped):
+                unread.append(stripped)
+            if current_finding_header is not None:
                 current_finding_body.append(line)
 
     _flush_finding()
+    _close_findings()
+    warnings.extend(f"unreadable finding in {batch.batch_id}: {text:.160}" for text in unread)
 
     # Cross-check: any CRITICAL/HIGH finding heading overrides an accidental APPROVED row.
     blocking_by_story: dict[str, tuple[int, int]] = {}
@@ -1086,6 +1166,7 @@ def parse_batch_review_report(
         findings=tuple(findings),
         missing_keys=tuple(missing_keys),
         warnings=tuple(warnings),
+        unread_findings=tuple(unread),
     )
 
 
@@ -1627,9 +1708,36 @@ def _provider_attempt_order(
     return ordered
 
 
+# Ends the header of a report whose round left the tree unchanged. Reports of older
+# versions do not have it: they were stored before that check.
+_TREE_CHECKED = " tree=unchanged -->"
+
+
+def settle_round_reports(round_dir: Path, batch_ids: Iterable[str], *, mutated: bool) -> None:
+    """Make the reports of a finished round reusable, or none of them after a mutation.
+
+    ``run_review_round`` stores each new answer as ``<batch>.unchecked.md``, which no
+    review reads. So an answer is not reusable if the process dies before this call.
+    After a mutation, every report of the round, reused ones included, stays only as
+    ``<batch>.rejected.md`` for the user.
+    """
+    for batch_id in batch_ids:
+        final = round_dir / f"{batch_id}.md"
+        unchecked = round_dir / f"{batch_id}.unchecked.md"
+        if mutated:
+            source = unchecked if unchecked.exists() else final
+            if source.exists():
+                source.replace(round_dir / f"{batch_id}.rejected.md")
+            final.unlink(missing_ok=True)
+        elif unchecked.exists():
+            text = unchecked.read_text(encoding="utf-8").replace(" -->", _TREE_CHECKED, 1)
+            unchecked.write_text(text, encoding="utf-8")
+            unchecked.replace(final)
+
+
 def _cached_header_matches(text: str, head_sha: str) -> tuple[bool, str, str]:
     m = re.match(
-        r"<!--\s*reviewed_by=(\S+)\s+model=(\S+)\s+head=(\S+)\s+round=(\d+)\s*-->",
+        r"<!--\s*reviewed_by=(\S+)\s+model=(\S+)\s+head=(\S+)\s+round=(\d+)\s+tree=unchanged\s*-->",
         text.lstrip(),
     )
     if not m:
@@ -1660,6 +1768,9 @@ def run_review_round(
     ``integration_batch`` runs beside the batches. Its report is the last item of
     the result and never enters the batch verdicts or findings. It is ``None``
     when the pass did not run or failed in every provider.
+
+    The caller must compare the tree and then call ``settle_round_reports``. Until
+    then, no new report is reusable.
     """
     round_dir.mkdir(parents=True, exist_ok=True)
     progress_path = round_dir / "progress.json"
@@ -1693,7 +1804,13 @@ def run_review_round(
         # An integration report is valid only for the same HEAD and the same base.
         cache_key = f"{integration_base}..{head_sha}" if is_integration else head_sha
 
-        # Resumable cache — only valid for the exact same HEAD and complete parse.
+        out_unchecked = round_dir / f"{batch.batch_id}.unchecked.md"
+        # Left by a process that died before the tree check: it proves nothing.
+        if out_unchecked.exists():
+            out_unchecked.replace(round_dir / f"{batch.batch_id}.interrupted.md")
+
+        # Resumable cache: only for the exact same HEAD and a report that approves every
+        # story. A rejected batch is reviewed again, or its verdict could never change.
         if out_md.exists():
             cached = out_md.read_text(encoding="utf-8", errors="replace")
             head_ok, c_prov, c_model = _cached_header_matches(cached, cache_key)
@@ -1701,7 +1818,7 @@ def run_review_round(
                 parsed = parse_report(
                     cached, batch, provider=c_prov, model=c_model, round_num=round_num
                 )
-                if parsed.table_found and not parsed.missing_keys:
+                if parsed.is_clean:
                     return (
                         {
                             "batch": batch.batch_id,
@@ -1772,12 +1889,12 @@ def run_review_round(
                     round_num=round_num,
                 )
                 last_parsed = parsed
-                if rc == 0 and parsed.table_found and not parsed.missing_keys:
+                if rc == 0 and parsed.is_valid:
                     header = (
                         f"<!-- reviewed_by={spec.executable} model={spec.model} "
                         f"head={cache_key} round={round_num} -->\n"
                     )
-                    out_md.write_text(header + stdout + "\n", encoding="utf-8")
+                    out_unchecked.write_text(header + stdout + "\n", encoding="utf-8")
                     out_err.write_text("\n".join(err_logs), encoding="utf-8")
                     return (
                         {
@@ -1801,6 +1918,7 @@ def run_review_round(
                     )
                 err_logs.append(
                     f"[parse_check table_found={parsed.table_found} missing={list(parsed.missing_keys)} "
+                    f"unread={list(parsed.unread_findings)} "
                     f"warnings={list(parsed.warnings)}]"
                 )
             except subprocess.TimeoutExpired:
@@ -1845,6 +1963,7 @@ def run_review_round(
                 findings=last_parsed.findings,
                 missing_keys=last_parsed.missing_keys,
                 warnings=last_parsed.warnings,
+                unread_findings=last_parsed.unread_findings,
             )
         else:
             fail_parsed = ParsedBatchReport(
@@ -2309,20 +2428,50 @@ def render_consolidated_report(summary: dict) -> str:
             f"| R{v['round_num']} | `{v['provider']}:{v['model']}` | {v['summary']} |"
         )
 
-    open_findings = summary.get("open_findings", [])
-    lines.extend(["", "## Achados em Aberto", ""])
-    if not open_findings and summary.get("integration_findings"):
-        lines.append("Nenhum achado dos lotes em aberto. Veja os achados do passe de integração abaixo.")
-    elif not open_findings:
-        lines.append("Nenhum achado CRITICAL, HIGH ou MEDIUM em aberto.")
-    else:
-        for f in open_findings:
+    # A failed answer can hold findings that no list below has.
+    failed = [
+        (entry["round"], batch_id, result)
+        for entry in summary.get("rounds", [])
+        for batch_id, result in entry["batches"].items()
+        if result["status"] == "failed"
+    ]
+    if failed:
+        lines.extend(["", "## Lotes sem Resposta Válida", ""])
+        lines.extend(
+            f"- **`{batch_id}`, rodada {number}:** {result['reason'] or 'nenhum provider deu uma resposta válida'}. "
+            f"As respostas recebidas, se houver, estão em `round-{number}/{batch_id}.*.out`."
+            for number, batch_id, result in failed
+        )
+
+    def add_findings(items: Sequence[Mapping[str, Any]]) -> None:
+        for f in items:
             lines.append(
                 f"### [{f['severity']}] [{f['story_short_id']}] {f['title']} — `{f['location']}`"
             )
             if f.get("body"):
                 lines.append(f["body"])
             lines.append("")
+
+    open_findings = summary.get("open_findings", [])
+    non_blocking = summary.get("non_blocking_findings", [])
+    lines.extend(["", "## Achados em Aberto", ""])
+    if not open_findings and summary.get("integration_findings"):
+        lines.append("Nenhum achado dos lotes em aberto. Veja os achados do passe de integração abaixo.")
+    elif not open_findings and non_blocking:
+        lines.append("Nenhum achado bloqueia uma story. Veja abaixo os achados das stories aprovadas.")
+    elif not open_findings:
+        lines.append("Nenhum achado CRITICAL, HIGH ou MEDIUM em aberto.")
+    else:
+        add_findings(open_findings)
+    if non_blocking:
+        lines.extend([
+            "",
+            "## Achados que Não Bloquearam",
+            "",
+            "O revisor aprovou estas stories com os achados abaixo. Ninguém os corrigiu.",
+            "",
+        ])
+        add_findings(non_blocking)
 
     integration = summary.get("integration")
     if integration:
@@ -2416,6 +2565,7 @@ def execute_batch_review(
             "rounds": [],
             "verdicts": {},
             "open_findings": [],
+            "non_blocking_findings": [],
             "integration": {"ran": False, "ok": True, "reason": "no stories to review"},
             "integration_findings": [],
             "report_path": "",
@@ -2689,6 +2839,7 @@ def execute_batch_review(
 
         after_snap = snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes)
         mutated, mut_reason = tree_mutated(before_snap, after_snap)
+        settle_round_reports(round_dir, batch_results, mutated=mutated)
 
         batch_verdicts.update(round_verdicts)
         if integration_report is not None:
@@ -2947,6 +3098,11 @@ def execute_batch_review(
         for k in sorted(non_approved, key=_natural_key)
         for f in findings_by_story.get(k, [])
     ]
+    non_blocking_findings = [
+        asdict(f)
+        for k in sorted(approved, key=_natural_key)
+        for f in findings_by_story.get(k, [])
+    ]
 
     # A commit that no pass reviewed, for example of a fix agent that halted the
     # run, leaves the pass pending.
@@ -3003,6 +3159,7 @@ def execute_batch_review(
         "rounds": rounds_log,
         "verdicts": {k: asdict(v) for k, v in sorted(final_verdicts.items(), key=lambda kv: _natural_key(kv[0]))},
         "open_findings": open_findings,
+        "non_blocking_findings": non_blocking_findings,
         "integration": integration,
         "integration_base": metadata["integration_base"],
         "integration_inherited": (
