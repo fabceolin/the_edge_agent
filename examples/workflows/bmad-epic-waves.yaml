@@ -283,6 +283,9 @@ state_schema:
   closed_epics: list          # multi-épico: ["epic-1"] completos, calculados em código
   open_epics: dict            # multi-épico: {"epic-11": ["11-2-d"]} stories que mantêm o épico aberto
   epics_flipped: list         # épicos que close_epics gravou como done
+  closure_inputs: dict        # multi-épico: status e fatos usados no cálculo, conferidos de novo antes do flip
+  closure_note: str           # multi-épico: por que nenhum épico fechou
+  retro_document_path: str    # multi-épico: path livre para o documento, calculado em código
   retro_output: str
   final_status: str
   # ---- redes de segurança portadas do JS ----
@@ -2535,7 +2538,7 @@ nodes:
     description: Confere all_done no sprint-status e roda a suíte (porta verifyPrompt)
     run: |
       import os, re, subprocess, yaml
-      from the_edge_agent.bmad_epic_waves_closure import compute_epic_closure, epic_story_statuses
+      from the_edge_agent.bmad_epic_waves_closure import closure_inputs, compute_epic_closure, epic_story_statuses
       repo = state.get("repo_path", ".")
       ss_full = os.path.join(repo, state.get("sprint_status_path", "_bmad-output/implementation-artifacts/sprint-status.yaml"))
       epic_num, epic_key = state.get("epic_num",""), state.get("epic_key","")
@@ -2622,21 +2625,34 @@ nodes:
       integrated = set(state.get("marked_done", []) or []) | set(pending_review)
       incomplete_keys = sorted(set(cand_keys) - integrated)
       incomplete_keys = sorted(set(incomplete_keys) | set(merge_conflicts))
-      all_done = total > 0 and done == total and not incomplete_keys and suite_green
+      # No multi-épico, um review final interrompido (fail-closed) não deixa nenhum épico fechar.
+      br = state.get("batch_review_result") or {}
+      halt = str(br.get("halt_reason") or "") if multi and br.get("ran") else ""
+      all_done = total > 0 and done == total and not incomplete_keys and suite_green and not halt
       if pending_review:
           print(f"⚠️  {len(pending_review)} story(ies) integradas SEM aprovação, aguardando seu review: {pending_review}")
       if all_done:
           for branch in (state.get("merged_branches", {}) or {}).values():
               subprocess.run(["git","branch","-D",branch], cwd=repo, capture_output=True)
       print(f"Verify: {done}/{total} done, suite_green={suite_green}, cobre_o_epico={suite_covers}, incomplete={incomplete_keys}, pending_review={pending_review}, all_done={all_done}")
-      closed_epics, open_epics = [], {}
+      closed_epics, open_epics, inputs = [], {}, {}
+      closure_note = f"review final interrompido: {halt}" if halt else ""
       if multi:
-          closure = compute_epic_closure(dev_status, epic_nums, unintegrated=set(incomplete_keys), suite_green=suite_green)
+          facts = {"unintegrated": set(incomplete_keys), "suite_green": suite_green, "review_halted": bool(halt)}
+          closure = compute_epic_closure(dev_status, epic_nums, **facts)
+          inputs = closure_inputs(dev_status, **facts)
           closed_epics = list(closure.closed)
           open_epics = {k: list(v) for k, v in closure.pending.items()}
           print(f"Épicos: completos={closed_epics}, já fechados={list(closure.already_closed)}, abertos={open_epics}")
+          if closure_note:
+              print(f"Nenhum épico fecha: {closure_note}")
+          for epic in closure.already_closed:
+              late = [k for k, s in epic_story_statuses(dev_status, epic.removeprefix("epic-")).items() if s != "done"]
+              if late:
+                  print(f"⚠️  {epic} já está fechado, mas tem stories que não estão done: {', '.join(late)}")
       return {"all_done": all_done, "done_count": done, "total_count": total,
               "closed_epics": closed_epics, "open_epics": open_epics,
+              "closure_inputs": inputs, "closure_note": closure_note,
               "suite_green": suite_green, "incomplete_keys": incomplete_keys,
               "marked_review": pending_review,
               "suite_covers_the_epic": bool(suite_covers) if suite_covers is not None else True,
@@ -2654,6 +2670,10 @@ nodes:
                    and not state.get("only_wave")
                    and not state.get("dry_run"))
       print(f"Retrospective: {'vai rodar' if run_retro else 'pulada'}")
+      if run_retro and state.get("multi_epic"):
+          from the_edge_agent.bmad_epic_waves_closure import retro_document_path
+          path = retro_document_path(state.get("repo_path", "."), state.get("implementation_artifacts_dir") or "", state.get("epic_key") or "epics")
+          return {"_run_retro": True, "retro_document_path": path}
       return {"_run_retro": run_retro}
     goto:
       - if: "state.get('_run_retro')"
@@ -2720,7 +2740,7 @@ nodes:
             - Uma seção curta por épico, completo ou aberto.
             - As pendências de cada épico aberto, com as stories listadas acima.
 
-            **Ao terminar, faça UM commit, só com o documento** (`git add <arquivo>` por nome, **nunca** `git add -A`/`.`). Grave em `{{ state.implementation_artifacts_dir }}/`, com `{{ state.epic_key }}`, `retro` e a data de hoje no nome. Mensagem: `docs({{ state.epic_key }}): retrospective`.
+            **Ao terminar, faça UM commit, só com o documento** (`git add <arquivo>` por nome, **nunca** `git add -A`/`.`). Grave exatamente em `{{ state.retro_document_path }}`. Mensagem: `docs({{ state.epic_key }}): retrospective`.
 
             **NÃO altere `{{ state.sprint_status_path }}`.** O workflow atualiza os status depois de conferir o documento commitado.
 
@@ -2740,7 +2760,9 @@ nodes:
   - name: close_epics
     description: No multi-épico, confere o documento commitado e grava done só nos épicos calculados
     run: |
-      from the_edge_agent.bmad_epic_waves_closure import flip_epics_done, resolve_retro_document
+      from the_edge_agent.bmad_epic_waves_closure import (
+          flip_epics_done, next_run_arg, recheck_epic_closure, resolve_retro_document,
+      )
       from the_edge_agent.bmad_epic_waves_git import heartbeat_main_repo_lock
       if not state.get("multi_epic"):
           return {"epics_flipped": []}  # com um só épico, o flip é do retro_run
@@ -2748,28 +2770,39 @@ nodes:
       if state.get("lock_owner"): heartbeat_main_repo_lock(repo, state["lock_owner"])
       out = state.get("retro_output", {})
       text = out.get("content", "") if isinstance(out, dict) else (str(out) if out else "")
-      document, reason = resolve_retro_document(repo, text)
+      closed = list(state.get("closed_epics") or [])
+      ss_rel = state.get("sprint_status_path", "_bmad-output/implementation-artifacts/sprint-status.yaml")
+
+      def _refuse(reason):
+          arg = next_run_arg([*closed, *(state.get("open_epics") or {})])
+          hint = f'. Na próxima execução, use arg: "{arg}" ("all" pula épicos sem story candidata)' if arg else ""
+          print(f"close_epics: nenhum épico fechado: {reason}{hint}")
+          return {"epics_flipped": [], "closure_note": reason + hint}
+
+      # O agente rodou por muito tempo: confere os status de novo antes de qualquer decisão.
+      closable, problems = recheck_epic_closure(repo, ss_rel, state.get("epic_nums") or [], closed, state.get("closure_inputs"))
+      if problems:
+          return _refuse("status alterado ou ilegível desde o cálculo: " + "; ".join(problems))
+      document, reason = resolve_retro_document(
+          repo, text, sprint_status_rel=ss_rel, artifacts_dir=state.get("implementation_artifacts_dir") or "")
       if not document:
-          print(f"close_epics: nenhum épico fechado: {reason}")
-          return {"epics_flipped": []}
+          return _refuse(reason)
       if not state.get("flip_epic_status", True):
           print(f"close_epics: flip_epic_status=false, status dos épicos mantido. Documento: {document}")
           return {"epics_flipped": []}
-      closed = list(state.get("closed_epics") or [])
-      ss_rel = state.get("sprint_status_path", "_bmad-output/implementation-artifacts/sprint-status.yaml")
-      flipped, error = flip_epics_done(repo, ss_rel, closed, document)
+      flipped, error = flip_epics_done(repo, ss_rel, closable, document)
       if error:
-          print(f"close_epics: nenhum épico fechado: {error}")
-      else:
-          print(f"close_epics: fechados={flipped}, documento={document}")
-          no_key = [k for k in closed if k not in flipped]
-          if no_key:
-              print(f"close_epics: sem chave em {ss_rel}, não fechados: {no_key}")
+          return _refuse(error)
+      print(f"close_epics: fechados={flipped}, documento={document}")
+      no_key = [k for k in closed if k not in flipped]
+      if no_key:
+          print(f"close_epics: sem chave em {ss_rel}, não fechados: {no_key}")
       return {"epics_flipped": flipped}
 
   - name: summary
     description: Relatório final do épico
     run: |
+      from the_edge_agent.bmad_epic_waves_closure import next_run_arg
       from the_edge_agent.bmad_epic_waves_git import release_main_repo_lock
       # Solta o lock ANTES de imprimir: uma invocação irmã esperando não deve ficar presa
       # atrás da formatação de um relatório.
@@ -2795,6 +2828,7 @@ nodes:
       ╚════════════════════════════════════════════════════════════╝
       """)
       print(f"Stories não integradas: {incomplete}")
+      next_run = ""
       if state.get("multi_epic"):
           flipped = state.get("epics_flipped") or []
           not_flipped = [k for k in state.get("closed_epics") or [] if k not in flipped]
@@ -2802,7 +2836,11 @@ nodes:
           if not_flipped:
               print(f"Épicos completos sem fechamento: {', '.join(not_flipped)}")
           for epic, keys in (state.get("open_epics") or {}).items():
-              print(f"Épico aberto: {epic}: {', '.join(keys) or 'nenhuma story pendente (suíte não verde ou épico sem stories)'}")
+              print(f"Épico aberto: {epic}: {', '.join(keys) or 'nenhuma story pendente (suíte não verde, review final interrompido ou épico sem stories)'}")
+          if state.get("closure_note"):
+              print(f"Fechamento não realizado: {state['closure_note']}")
+          arg = next_run_arg([*not_flipped, *(state.get("open_epics") or {})])
+          next_run = f'  Depois disso, na próxima execução use arg: "{arg}" ("all" pula épicos sem story candidata).' if arg else ""
       br = state.get("batch_review_result") or {}
       if br.get("ran"):
           print(
@@ -2830,6 +2868,8 @@ nodes:
                     f"{', '.join(pending_review)}")
               print("  Integradas no branch alvo e marcadas 'review' no sprint-status. "
                     "Feche o review na mão e flippe para 'done' — só então o épico fecha e a retrospective roda.")
+          if next_run:
+              print(next_run)
       blocked = state.get("blocked_stories", []) or []
       if blocked:
           print(f"Bloqueadas por dependência cross-épico (nenhum agente gasto): {', '.join(blocked)}")

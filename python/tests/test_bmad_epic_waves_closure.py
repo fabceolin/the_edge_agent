@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import subprocess
 import textwrap
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,9 @@ from the_edge_agent import YAMLEngine
 from the_edge_agent.bmad_epic_waves_closure import (
     compute_epic_closure,
     flip_epics_done,
+    next_run_arg,
     resolve_retro_document,
+    retro_document_path,
 )
 
 ROOT = Path(__file__).parents[2]
@@ -111,6 +114,10 @@ def test_closes_only_complete_epics_and_never_mixes_prefixes():
 
 def test_red_suite_closes_nothing():
     c = compute_epic_closure(STATUS, ["1", "11"], unintegrated=(), suite_green=False)
+    halted = compute_epic_closure(
+        STATUS, ["1", "11"], unintegrated=(), suite_green=True, review_halted=True
+    )
+    assert halted == c
     assert c.closed == ()
     assert c.pending == {"epic-1": (), "epic-11": ("11-2-d",)}
 
@@ -241,6 +248,36 @@ def test_flip_does_not_report_an_epic_that_is_not_in_the_file(repo):
     assert flipped == [] and "epic-9" in error
 
 
+@pytest.mark.parametrize("exc", [RuntimeError("boom"), KeyboardInterrupt()])
+def test_flip_restores_the_file_on_any_exception(repo, monkeypatch, exc):
+    import the_edge_agent.bmad_epic_waves_closure as mod
+
+    real = mod._git
+
+    def broken(where, *args):
+        if args[0] == "commit":
+            raise exc
+        return real(where, *args)
+
+    monkeypatch.setattr(mod, "_git", broken)
+    if isinstance(exc, Exception):
+        assert flip_epics_done(repo, SPRINT, ["epic-1"], RETRO) == ([], "boom")
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            flip_epics_done(repo, SPRINT, ["epic-1"], RETRO)
+    assert (repo / SPRINT).read_text(encoding="utf-8") == STATUS_TEXT
+
+
+@pytest.mark.parametrize("code, flipped", [(0, ["epic-1"]), (1, [])])
+def test_flip_survives_hook_output_that_is_not_utf8(repo, code, flipped):
+    fail_commits(repo)
+    (repo / ".git/hooks/pre-commit").write_bytes(b"#!/bin/sh\nprintf '\\377\\376' >&2\nexit %d\n" % code)
+    out, error = flip_epics_done(repo, SPRINT, ["epic-1"], RETRO)
+    assert out == flipped
+    assert bool(error) is (code == 1)
+    assert statuses(repo)["epic-1"] == ("done" if code == 0 else "in-progress")
+
+
 # ---------------------------------------------------------------------------
 # resolve_retro_document
 # ---------------------------------------------------------------------------
@@ -268,6 +305,36 @@ def test_document_rejects_every_unproved_path(repo, tmp_path):
         rel, reason = resolve_retro_document(repo, f"RETRO_DONE: {path}")
         assert rel == "" and reason, path
     assert resolve_retro_document(repo, "")[0] == ""
+
+
+def test_document_rejects_the_status_file_and_paths_outside_the_artifacts(repo):
+    commit_file(repo, RETRO, "# retro\n")
+    commit_file(repo, "docs/retro.md", "# retro\n")
+
+    def resolve(path, **kwargs):
+        return resolve_retro_document(repo, f"RETRO_DONE: {path}", **kwargs)
+
+    assert resolve("docs/retro.md") == ("docs/retro.md", "")
+    assert resolve(RETRO, sprint_status_rel=SPRINT, artifacts_dir="impl") == (RETRO, "")
+    for path in (SPRINT, "docs/retro.md"):
+        rel, reason = resolve(path, sprint_status_rel=SPRINT, artifacts_dir="impl")
+        assert rel == "" and reason
+    assert resolve(SPRINT, sprint_status_rel=SPRINT)[0] == ""
+
+
+def test_document_path_never_collides_with_an_existing_file(repo):
+    today = date.today().isoformat()
+    first = retro_document_path(repo, "impl", "epics-1-11")
+    assert first == f"impl/epics-1-11-retro-{today}.md"
+    (repo / first).write_text("x")
+    second = retro_document_path(repo, "impl", "epics-1-11")
+    assert second == f"impl/epics-1-11-retro-{today}-2.md"
+    (repo / second).write_text("x")
+    assert retro_document_path(repo, "impl", "epics-1-11").endswith("-3.md")
+
+
+def test_next_run_arg_lists_numeric_epics_in_order():
+    assert next_run_arg(["epic-11", "epic-1", "epic-11", "epic-td"]) == "1,11"
 
 
 # ---------------------------------------------------------------------------
@@ -319,33 +386,188 @@ def test_decide_retro_matrix(extra, expected):
     assert run_node("decide_retro", extra)["_run_retro"] is expected
 
 
-def close_state(repo: Path, content: str, **extra) -> dict:
-    return {
-        "repo_path": str(repo), "sprint_status_path": SPRINT, "multi_epic": True,
-        "closed_epics": ["epic-1"], "retro_output": {"content": content}, **extra,
-    }
+def after_verify(repo: Path, content: str = "", **extra) -> dict:
+    """State that close_epics receives after verify_epic and the agent."""
+    state = verify_state(repo, implementation_artifacts_dir="impl")
+    state.update(run_node("verify_epic", state))
+    return {**state, "retro_output": {"content": content}, **extra}
+
+
+def edit_status(repo: Path, old: str, new: str, commit: bool = True) -> str:
+    text = (repo / SPRINT).read_text(encoding="utf-8")
+    assert old in text
+    text = text.replace(old, new)
+    if commit:
+        commit_file(repo, SPRINT, text)
+    else:
+        (repo / SPRINT).write_text(text, encoding="utf-8")
+    return text
 
 
 def test_close_epics_without_document_flips_nothing(repo, capsys):
-    out = run_node("close_epics", close_state(repo, "I closed epic-1 and epic-11."))
+    out = run_node("close_epics", after_verify(repo, "I closed epic-1 and epic-11."))
     assert out["epics_flipped"] == []
     assert (repo / SPRINT).read_text(encoding="utf-8") == STATUS_TEXT
-    assert "RETRO_DONE" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "RETRO_DONE" in printed
+    assert '"1,11"' in printed
 
 
 def test_close_epics_flips_only_the_computed_epics(repo):
     commit_file(repo, RETRO, "# retro\n")
     text = f"epic-11 is done too\nRETRO_DONE: {RETRO}"
-    assert run_node("close_epics", close_state(repo, text))["epics_flipped"] == ["epic-1"]
+    assert run_node("close_epics", after_verify(repo, text))["epics_flipped"] == ["epic-1"]
     assert statuses(repo)["epic-11"] == "in-progress"
 
 
 @pytest.mark.parametrize("extra", [{"flip_epic_status": False}, {"multi_epic": False}])
 def test_close_epics_respects_the_flag_and_the_single_epic_path(repo, extra):
     commit_file(repo, RETRO, "# retro\n")
-    out = run_node("close_epics", close_state(repo, f"RETRO_DONE: {RETRO}", **extra))
+    out = run_node("close_epics", after_verify(repo, f"RETRO_DONE: {RETRO}", **extra))
     assert out["epics_flipped"] == []
     assert (repo / SPRINT).read_text(encoding="utf-8") == STATUS_TEXT
+
+
+def test_close_epics_reports_the_next_run_after_a_failed_flip(repo, capsys):
+    commit_file(repo, RETRO, "# retro\n")
+    state = after_verify(repo, f"RETRO_DONE: {RETRO}")
+    fail_commits(repo)
+    assert run_node("close_epics", state)["epics_flipped"] == []
+    printed = capsys.readouterr().out
+    assert "hook says no" in printed and '"1,11"' in printed
+
+
+# The two sequences that the review reproduced.
+
+
+def test_halted_final_review_closes_no_epic(repo, capsys):
+    halt = "integration pass has open findings only on stories outside this review: 1-2-b"
+    commit_file(repo, SPRINT, STATUS_TEXT.replace("11-2-d: review", "11-2-d: done"))
+    state = verify_state(repo, batch_review_result={
+        "ran": True, "halt_reason": halt,
+        "integration_findings": [{"severity": "CRITICAL", "story_key": "1-2-b"}],
+    })
+    out = run_node("verify_epic", state)
+    assert out["closed_epics"] == []
+    assert out["open_epics"] == {"epic-1": [], "epic-11": []}
+    assert out["all_done"] is False
+    assert halt in capsys.readouterr().out
+    state.update(out)
+    assert run_node("decide_retro", state)["_run_retro"] is False
+    assert run_node("summary", state)["final_status"] == "incomplete"
+    assert f"Fechamento não realizado: review final interrompido: {halt}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("review", [{}, {"ran": False}, {"ran": True, "halt_reason": ""}])
+def test_review_without_a_halt_does_not_block_closure(repo, review):
+    out = run_node("verify_epic", verify_state(repo, batch_review_result=review))
+    assert out["closed_epics"] == ["epic-1"]
+
+
+def test_halted_review_keeps_the_single_epic_result(repo):
+    out = run_node("verify_epic", verify_state(
+        repo, multi_epic=False, epic_num="1", epic_key="epic-1", epic_nums=[],
+        batch_review_result={"ran": True, "halt_reason": "x"},
+    ))
+    assert out["all_done"] is True
+
+
+def test_story_added_after_the_closure_blocks_the_flip(repo, capsys):
+    state = after_verify(repo, f"RETRO_DONE: {RETRO}")
+    assert state["closed_epics"] == ["epic-1"]
+    commit_file(repo, RETRO, "# retro\n")
+    text = edit_status(repo, "  1-2-b: done", "  1-3-late: backlog\n  1-2-b: done")
+    head = git(repo, "rev-parse", "HEAD")
+
+    out = run_node("close_epics", state)
+
+    assert out["epics_flipped"] == []
+    assert (repo / SPRINT).read_text(encoding="utf-8") == text
+    assert git(repo, "rev-parse", "HEAD") == head
+    printed = capsys.readouterr().out
+    assert "1-3-late: ausente -> backlog" in printed
+    assert '"1,11"' in printed
+    run_node("summary", {**state, **out})
+    assert "1-3-late: ausente -> backlog" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("commit", [True, False])
+@pytest.mark.parametrize("old, new, message", [
+    ("epic-11: in-progress", "epic-11: done", "epic-11: in-progress -> done"),
+    ("11-2-d: review", "11-2-d: done", "11-2-d: review -> done"),
+    ("epic-1: in-progress", "epic-1: done", "epic-1: in-progress -> done"),
+    ("epic-11-retrospective: optional", "epic-11-retrospective: done",
+     "epic-11-retrospective: optional -> done"),
+    ("  1-1-a: done\n", "", "1-1-a: done -> ausente"),
+])
+def test_agent_edit_of_a_run_status_blocks_every_flip(repo, capsys, old, new, message, commit):
+    state = after_verify(repo, f"RETRO_DONE: {RETRO}")
+    commit_file(repo, RETRO, "# retro\n")
+    text = edit_status(repo, old, new, commit)
+    assert run_node("close_epics", state)["epics_flipped"] == []
+    assert (repo / SPRINT).read_text(encoding="utf-8") == text
+    assert message in capsys.readouterr().out
+
+
+def test_parallel_change_of_another_epic_does_not_block(repo):
+    commit_file(repo, SPRINT, STATUS_TEXT + "  epic-12: in-progress\n  12-1-z: review\n")
+    state = after_verify(repo, f"RETRO_DONE: {RETRO}")
+    commit_file(repo, RETRO, "# retro\n")
+    edit_status(repo, "epic-12: in-progress\n  12-1-z: review", "epic-12: done\n  12-1-z: done\n  12-2-y: done")
+    assert run_node("close_epics", state)["epics_flipped"] == ["epic-1"]
+    assert statuses(repo)["epic-12"] == "done"
+
+
+@pytest.mark.parametrize("extra", [{"retro_output": {}}, {"flip_epic_status": False}])
+def test_status_check_prints_even_when_nothing_would_flip(repo, capsys, extra):
+    commit_file(repo, RETRO, "# retro\n")
+    state = after_verify(repo, f"RETRO_DONE: {RETRO}", **extra)
+    edit_status(repo, "11-2-d: review", "11-2-d: done")
+    assert run_node("close_epics", state)["epics_flipped"] == []
+    assert "11-2-d: review -> done" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("broken", ["delete", "invalid", "no snapshot"])
+def test_status_check_fails_closed(repo, broken):
+    commit_file(repo, RETRO, "# retro\n")
+    state = after_verify(repo, f"RETRO_DONE: {RETRO}")
+    if broken == "delete":
+        (repo / SPRINT).unlink()
+    elif broken == "invalid":
+        (repo / SPRINT).write_text("a: [", encoding="utf-8")
+    else:
+        state.pop("closure_inputs")
+    out = run_node("close_epics", state)
+    assert out["epics_flipped"] == [] and out["closure_note"]
+
+
+def test_already_closed_epic_with_an_open_story_prints_a_warning(repo, capsys):
+    text = edit_status(repo, "epic-11: in-progress", "epic-11: done")
+    text = edit_status(repo, "epic-11-retrospective: optional", "epic-11-retrospective: done")
+    out = run_node("verify_epic", verify_state(repo))
+    assert "epic-11" not in out["closed_epics"] and "epic-11" not in out["open_epics"]
+    printed = capsys.readouterr().out
+    assert "epic-11 já está fechado, mas tem stories que não estão done: 11-2-d" in printed
+    assert (repo / SPRINT).read_text(encoding="utf-8") == text
+
+
+def test_retro_document_path_reaches_the_prompt(repo):
+    state = after_verify(repo)
+    state.update(run_node("decide_retro", state))
+    path = state["retro_document_path"]
+    assert path == f"impl/epics-1-11-retro-{date.today().isoformat()}.md"
+    assert f"`{path}`" in render_prompt(state)
+
+
+@pytest.mark.parametrize("review", [{"ran": True}, {}])
+def test_summary_gives_the_next_run_for_pending_reviews(capsys, review):
+    run_node("summary", {
+        "multi_epic": True, "marked_review": ["11-2-d"], "batch_review_result": review,
+        "open_epics": {"epic-11": ["11-2-d"], "epic-1": ["1-2-b"]},
+    })
+    assert '"1,11"' in capsys.readouterr().out
+    run_node("summary", {"multi_epic": False, "marked_review": ["1-2-b"], "batch_review_result": review})
+    assert "próxima execução" not in capsys.readouterr().out
 
 
 def test_summary_prints_closed_and_open_epics(capsys):
