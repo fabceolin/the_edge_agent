@@ -81,8 +81,12 @@ description: |
       consolidado no batch review (mesma sintaxe agnóstica de dev_harness).
     batch_review_fix_harness_command (str, opcional): override explícito de executável do fix.
     batch_review_fix_model (str, opcional; default dev_model): modelo do agente de fix.
-    batch_review_output_dir (str, opcional; default <receipts_dir>/batch-review): diretório
-      para prompts, relatórios por lote, progress.json retomável e relatório consolidado.
+    batch_review_output_dir (str, opcional; default
+      <git common dir>/tea-epic-waves/batch-review/<epic_key>/<12 primeiros caracteres de
+      run_base_head>): diretório para prompts, relatórios por lote, progress.json retomável,
+      relatório consolidado e batch-review-run.json. O default sobrevive a reboot, não aparece
+      no `git status` e nenhuma execução o apaga. Com stories pendentes, o relatório imprime o
+      comando que repete o review.
     batch_review_timeout (int, default 1800): timeout (s) por lote de review.
     batch_review_fix_timeout (int, default 3600): timeout (s) do agente de fix consolidado.
     batch_review_extra_rules (str, opcional): regras extras de segurança/revisão do repo
@@ -1461,11 +1465,16 @@ nodes:
       )
       raw_br_integration = state.get("batch_review_integration_pass")
       batch_review_integration_pass = True if raw_br_integration is None else bool(raw_br_integration)
+      # HEAD antes de qualquer merge desta rodada: é o que delimita o range do épico para
+      # a checagem de cobertura da suíte no verify, e identifica a rodada no review final.
+      run_base_head = subprocess.run(["git","rev-parse","HEAD"], cwd=repo_abs, capture_output=True, text=True).stdout.strip()
       batch_review_output_dir = str(state.get("batch_review_output_dir") or "").strip()
       if batch_review_output_dir and not os.path.isabs(batch_review_output_dir):
           batch_review_output_dir = os.path.realpath(os.path.join(repo_abs, batch_review_output_dir))
-      elif not batch_review_output_dir:
-          batch_review_output_dir = os.path.join(receipts_dir, "batch-review")
+      elif not batch_review_output_dir and run_base_head:
+          # Só calcula o caminho: quem cria o diretório é o nó batch_review.
+          from the_edge_agent.bmad_epic_waves_batch_review import default_review_output_dir
+          batch_review_output_dir = str(default_review_output_dir(repo_abs, epic_key, run_base_head))
 
       br_pools, br_fallbacks = [], []
       if review_mode == "batch_end":
@@ -1662,10 +1671,6 @@ nodes:
       with open(dot_path, "w") as f:
           f.write(dot_content)
       print(f"DOT gerado: {dot_path} ({len(keys)} nós, {sum(len(v) for v in deps.values())} arestas)")
-
-      # HEAD antes de qualquer merge desta rodada: é o que delimita o range do épico para
-      # a checagem de cobertura da suíte no verify.
-      run_base_head = subprocess.run(["git","rev-parse","HEAD"], cwd=repo_abs, capture_output=True, text=True).stdout.strip()
 
       common_out = {
           "review_mode": review_mode, "defer_tests": defer_tests,
@@ -2454,9 +2459,8 @@ nodes:
           max_parallel=max_parallel,
           timeout=timeout_s,
       )
+      # Vazio: execute_batch_review calcula o mesmo diretório padrão do build_waves.
       out_dir = str(state.get("batch_review_output_dir") or "").strip()
-      if not out_dir and state.get("receipts_dir"):
-          out_dir = os.path.join(state["receipts_dir"], "batch-review")
 
       raw_fix_h = state.get("batch_review_fix_harness")
       raw_fix_cmd = state.get("batch_review_fix_harness_command") or (

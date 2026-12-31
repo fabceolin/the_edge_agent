@@ -27,6 +27,10 @@ After all waves integrate, this module orchestrates the deferred review stage:
 Can also be invoked directly as a standalone CLI:
 
     python -m the_edge_agent.bmad_epic_waves_batch_review --repo ... --stories ...
+
+Each run writes ``batch-review-run.json`` in its output directory. The CLI reads
+it, so a later review of the pending stories keeps the base of the run, its full
+story list and any open integration verdict. The report prints that command.
 """
 
 from __future__ import annotations
@@ -38,10 +42,12 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -49,6 +55,8 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 import yaml
 
 from the_edge_agent.bmad_epic_waves_git import (
+    _safe_ref_component,
+    branch_tip,
     heartbeat_main_repo_lock,
     is_ancestor,
 )
@@ -76,6 +84,11 @@ DEFAULT_FIX_EFFORT: dict[str, str] = {
 
 
 INTEGRATION_BATCH_ID = "INTEGRATION"
+
+RUN_METADATA_NAME = "batch-review-run.json"
+
+# Replaces a secret in the printed rerun command. The CLI refuses it.
+REDACTED = "[REDACTED]"
 
 # Most severe first. A story takes the most severe of its two verdicts.
 _VERDICT_SEVERITY = ("BLOCKED", "CHANGES_REQUESTED", "ERROR", "MISSING", "APPROVED")
@@ -1977,6 +1990,132 @@ def promote_approved_stories(
 
 
 # ---------------------------------------------------------------------------
+# Rerun: output directory, run metadata and printed command
+# ---------------------------------------------------------------------------
+
+
+def _review_output_root(repo: str | Path) -> Path:
+    """Return the review directory in the git common dir, where the merge lock lives."""
+    common = _git_out(repo, "rev-parse", "--git-common-dir")
+    if not common:
+        raise ValueError(f"not a git repository: {repo}")
+    return (Path(repo) / common).resolve() / "tea-epic-waves" / "batch-review"
+
+
+def default_review_output_dir(repo: str | Path, epic_key: str, base_head: str) -> Path:
+    """Return the review directory of one run, without creating it.
+
+    It survives a reboot, never shows in ``git status``, and no run deletes it.
+    """
+    if not base_head:
+        raise ValueError("the default review output directory needs the base of the run")
+    return (
+        _review_output_root(repo)
+        / _safe_ref_component(str(epic_key))
+        / _safe_ref_component(base_head[:12])
+    )
+
+
+def _pass_is_pending(metadata: Mapping[str, Any]) -> bool:
+    return bool(metadata["integration_pending"] or metadata["integration_open"])
+
+
+def load_run_metadata(path: Path) -> dict | None:
+    """Read the metadata of a review run, or ``None`` when the file does not exist.
+
+    Raises ``ValueError`` when the file is unreadable or malformed: to treat it
+    as absent would drop an open integration verdict.
+    """
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"corrupt review metadata {path}: {exc}") from exc
+    valid = (
+        isinstance(meta, dict)
+        and isinstance(meta.get("base_head"), str)
+        and isinstance(meta.get("story_keys"), list)
+        and all(isinstance(k, str) for k in meta["story_keys"])
+        and isinstance(meta.get("integration_open"), list)
+        and all(isinstance(f, dict) for f in meta["integration_open"])
+        and isinstance(meta.get("integration_pending"), bool)
+    )
+    if not valid:
+        raise ValueError(f"corrupt review metadata {path}: missing key or wrong type")
+    return meta
+
+
+_SECRET_NAME = (
+    r"[\w-]*(?:passw(?:or)?d|passphrase|[_-]pass|secret|token(?!s)|credential"
+    r"|(?:api|access|private)[_-]?key)[\w-]*"
+)
+# A value that starts with ``$`` is a reference to a variable, not a secret.
+_SECRET_VALUE = r"""(?!["']?\$)(?:"[^"]*"|'[^']*'|[^\s;&|"'])+"""
+_HEADER_VALUE = r"""(?!\$)[^\s"']+"""
+_SECRET_RES = (
+    re.compile(rf"({_SECRET_NAME}=|--{_SECRET_NAME}\s+){_SECRET_VALUE}", re.I),
+    re.compile(rf"(\bauthorization:\s*(?:\w+\s+)?|\bx-{_SECRET_NAME}:\s*){_HEADER_VALUE}", re.I),
+    re.compile(r"(://[^\s:/@]*:)(?!\$)[^\s@]+(?=@)"),
+    re.compile(r"()\b(?:sk-|ghp_|github_pat_|xox[abp]-|AKIA)[\w-]{16,}"),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Replace the values that look like secrets. This is a heuristic."""
+    for pattern in _SECRET_RES:
+        text = pattern.sub(lambda m: m.group(1) + REDACTED, text)
+    return text
+
+
+def render_rerun_command(
+    config: BatchReviewConfig, output_dir: Path, pending: Sequence[str]
+) -> str:
+    """Return the shell command that repeats this review over ``pending``."""
+
+    def providers_json(specs: Sequence[ProviderSpec]) -> str:
+        return json.dumps([asdict(p) for p in specs], ensure_ascii=False) if specs else ""
+
+    options = {
+        "--repo": str(Path(config.repo_path).resolve()),
+        "--stories": ",".join(pending),
+        "--base-head": config.run_base_head,
+        "--output-dir": str(output_dir),
+        "--sprint-status": config.sprint_status_path,
+        "--impl-dir": config.implementation_artifacts_dir,
+        "--target": config.target_branch,
+        "--providers": providers_json(config.providers),
+        "--fallback-providers": providers_json(config.fallback_providers),
+        "--fix-harness": config.fix_harness,
+        "--fix-harness-command": config.fix_command,
+        "--fix-model": config.fix_model,
+        "--fix-timeout": str(config.fix_timeout),
+        "--max-stories": str(config.max_stories_per_batch),
+        "--max-parallel": str(config.max_parallel),
+        "--max-rounds": str(config.max_rounds),
+        "--test-command": _redact_secrets(config.test_command),
+        "--test-timeout": str(config.test_timeout),
+        "--lang": config.communication_language,
+        "--extra-rules": _redact_secrets(config.extra_rules),
+    }
+    flags = {
+        "--no-auto-fix": not config.auto_fix,
+        "--no-promote": not config.promote_approved,
+        "--defer-tests": config.defer_tests,
+        # Without a base, the CLI turns the pass off by itself and warns.
+        "--no-integration-pass": not config.integration_pass and bool(config.run_base_head),
+    }
+    argv = [sys.executable or "python3", "-m", "the_edge_agent.bmad_epic_waves_batch_review"]
+    for name, value in options.items():
+        if value.startswith("-"):
+            argv.append(f"{name}={value}")  # argparse would read it as an option
+        elif value:
+            argv.extend([name, value])
+    argv.extend(name for name, on in flags.items() if on)
+    return shlex.join(argv)
+
+
+# ---------------------------------------------------------------------------
 # Consolidated report generation
 # ---------------------------------------------------------------------------
 
@@ -2045,6 +2184,25 @@ def render_consolidated_report(summary: dict) -> str:
             if f.get("body"):
                 lines.append(f["body"])
             lines.append("")
+
+    rerun_command = summary.get("rerun_command")
+    if rerun_command:
+        lines.extend([
+            "",
+            "## Repetir o Review",
+            "",
+            "Este comando revisa só as stories pendentes, com as opções desta execução:",
+            "",
+            "```bash",
+            rerun_command,
+            "```",
+        ])
+        if REDACTED in rerun_command:
+            lines.extend([
+                "",
+                f"Um valor com aparência de segredo foi trocado por `{REDACTED}`. "
+                "Preencha o valor antes de executar.",
+            ])
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -2115,6 +2273,7 @@ def execute_batch_review(
             "suite_green": None,
             "verified_head": "",
             "halt_reason": "",
+            "rerun_command": "",
         }
 
     if not config.providers:
@@ -2124,10 +2283,16 @@ def execute_batch_review(
         config.providers = pools
         config.fallback_providers = fallbacks
 
+    # Full SHA: a symbolic base would move with the next commit.
+    base_head = config.run_base_head and (
+        branch_tip(repo_path, config.run_base_head) or config.run_base_head
+    )
     if config.output_dir:
         out_dir = Path(config.output_dir)
         if not out_dir.is_absolute():
             out_dir = (repo_path / out_dir).resolve()
+    elif base_head:
+        out_dir = default_review_output_dir(repo_path, epic_key, base_head)
     else:
         safe_epic = re.sub(r"[^A-Za-z0-9._-]+", "-", str(epic_key or "batch-review"))
         out_dir = Path(tempfile.gettempdir()) / "tea-epic-waves" / f"batch-review-{safe_epic}"
@@ -2141,6 +2306,19 @@ def execute_batch_review(
         ignore_prefixes = (rel_out.as_posix(),)
     except ValueError:
         ignore_prefixes = ()
+
+    # The temporary directory is shared by unrelated runs, so it has no previous run.
+    metadata_path = out_dir / RUN_METADATA_NAME
+    previous = load_run_metadata(metadata_path) if config.output_dir or base_head else None
+    if previous and base_head and previous["base_head"] not in ("", base_head):
+        print(
+            f"batch_review: {metadata_path} belongs to a run with another base "
+            f"({previous['base_head']}); replacing it"
+            + (" although its integration pass is still pending" if _pass_is_pending(previous) else ""),
+            file=sys.stderr,
+            flush=True,
+        )
+        previous = None
 
     stories = discover_story_review_inputs(
         repo_path,
@@ -2160,9 +2338,9 @@ def execute_batch_review(
     integration_verdicts: dict[str, StoryVerdict] = {}
     integration_findings: list[ReviewFinding] = []
     integration = {"ran": False, "ok": True, "reason": "integration pass is disabled"}
-    integration_due = False
     integration_stories: list[StoryReviewInput] = []
     integration_base = ""
+    integration_head = ""  # HEAD that the last valid pass reviewed
     findings_by_story: dict[str, list[ReviewFinding]] = {}
     fix_commits: list[str] = []
     halt_reason = ""
@@ -2170,6 +2348,50 @@ def execute_batch_review(
     verified_head = ""
     suite_failure_output = ""
     suite_status_note = ""
+
+    # Decided once: each later round follows a fix commit, so the pass repeats.
+    round_one_batches = plan_review_batches(
+        stories,
+        max_stories=config.max_stories_per_batch,
+        num_providers=len(config.providers),
+    )
+    integration_wanted = config.integration_pass and (
+        len(round_one_batches) > 1 or config.integration_force
+    )
+    integration_due = False
+    if integration_wanted:
+        # Resolved once: a symbolic base must not move with the fix commits.
+        integration_base, base_error = _resolve_integration_base(repo_path, config.run_base_head)
+        integration.update(ok=not base_error, reason=base_error)
+        # Always includes story_keys: no pending story may skip the pass.
+        integration_stories = discover_story_review_inputs(
+            repo_path,
+            list(dict.fromkeys([*config.integration_story_keys, *config.story_keys])),
+            implementation_artifacts_dir=config.implementation_artifacts_dir,
+            run_base_head=config.run_base_head,
+            merged_tips=config.merged_tips,
+        )
+        integration_due = not base_error
+    elif config.integration_pass:
+        integration["reason"] = "a single batch already reviewed every story"
+
+    # Written before any review: if this process dies, a rerun still knows that
+    # the pass was due. The end of the run settles it.
+    metadata = {
+        "base_head": base_head or (previous["base_head"] if previous else ""),
+        "story_keys": list(
+            dict.fromkeys(
+                [
+                    *(previous["story_keys"] if previous else []),
+                    *config.integration_story_keys,
+                    *config.story_keys,
+                ]
+            )
+        ),
+        "integration_open": previous["integration_open"] if previous else [],
+        "integration_pending": integration_wanted or bool(previous and _pass_is_pending(previous)),
+    }
+    _write_json_atomic(metadata_path, metadata)
 
     # When tests were deferred during waves, measure the merged tree upfront so
     # reviewers and the fix agent have ground-truth integration test status.
@@ -2210,26 +2432,6 @@ def execute_batch_review(
             max_stories=config.max_stories_per_batch,
             num_providers=len(config.providers),
         )
-        # Decided once: each later round follows a fix commit, so the pass repeats.
-        if round_num == 1 and config.integration_pass:
-            integration_due = len(batches) > 1 or config.integration_force
-            if not integration_due:
-                integration["reason"] = "a single batch already reviewed every story"
-            else:
-                # Resolved once: a symbolic base must not move with the fix commits.
-                integration_base, base_error = _resolve_integration_base(
-                    repo_path, config.run_base_head
-                )
-                integration.update(ok=not base_error, reason=base_error)
-                # Always includes story_keys: no pending story may skip the pass.
-                integration_stories = discover_story_review_inputs(
-                    repo_path,
-                    list(dict.fromkeys([*config.integration_story_keys, *config.story_keys])),
-                    implementation_artifacts_dir=config.implementation_artifacts_dir,
-                    run_base_head=config.run_base_head,
-                    merged_tips=config.merged_tips,
-                )
-                integration_due = not base_error
         integration_batch = (
             ReviewBatch(
                 batch_id=INTEGRATION_BATCH_ID,
@@ -2271,6 +2473,7 @@ def execute_batch_review(
             integration_verdicts = integration_report.verdicts
             integration_findings = list(integration_report.findings)
             integration = {"ran": True, "ok": True, "reason": ""}
+            integration_head = "" if mutated else head_sha
         elif integration_batch is not None:
             # The previous findings, if any, stay open: nothing proved them fixed.
             failed = batch_results[INTEGRATION_BATCH_ID]
@@ -2511,6 +2714,20 @@ def execute_batch_review(
         for f in findings_by_story.get(k, [])
     ]
 
+    # Computed before the promotion commit, which moves HEAD. A fix commit that no
+    # pass reviewed leaves the pass pending.
+    if integration_verdicts:
+        metadata["integration_open"] = [asdict(f) for f in integration_findings]
+    if integration_wanted:
+        integration_settled = (
+            integration["ok"]
+            and not integration_findings
+            and all(v.verdict == "APPROVED" for v in integration_verdicts.values())
+            and integration_head == _git_out(repo_path, "rev-parse", "HEAD")
+        )
+    else:
+        integration_settled = not metadata["integration_pending"]
+
     # Promote approved stories ONLY when no fail-closed halt occurred and any
     # executed suite check passed.
     can_promote = (
@@ -2567,7 +2784,16 @@ def execute_batch_review(
         "verified_head": verified_head,
         "final_head": final_head,
         "halt_reason": halt_reason,
+        "rerun_command": (
+            render_rerun_command(
+                replace(config, run_base_head=metadata["base_head"]), out_dir, still_pending_review
+            )
+            if still_pending_review
+            else ""
+        ),
     }
+    metadata["integration_pending"] = not integration_settled
+    _write_json_atomic(metadata_path, metadata)
 
     report_path = out_dir / "batch-review-report.md"
     summary_path = out_dir / "batch-review-summary.json"
@@ -2597,9 +2823,24 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p.add_argument("--sprint-status", default="_bmad-output/implementation-artifacts/sprint-status.yaml")
     p.add_argument("--impl-dir", default="_bmad-output/implementation-artifacts")
     p.add_argument("--target", default="main")
-    p.add_argument("--base-head", default="")
-    p.add_argument("--output-dir", default="")
-    p.add_argument("--providers", default="", help="Comma-separated pool harnesses, e.g. 'claude,claude-b,codex'")
+    p.add_argument(
+        "--base-head",
+        default="",
+        help="Commit before the first merge of the run (default: the base in the run metadata)",
+    )
+    p.add_argument(
+        "--output-dir",
+        default="",
+        help=f"Review directory; its {RUN_METADATA_NAME} tells which run this review continues",
+    )
+    p.add_argument(
+        "--providers",
+        default="",
+        help="Comma-separated pool harnesses, e.g. 'claude,claude-b,codex', or a JSON list of provider objects",
+    )
+    p.add_argument(
+        "--fallback-providers", default="", help="Fallback-only providers, same format as --providers"
+    )
     p.add_argument("--review-harness", default="agy")
     p.add_argument("--review-harness-command", default="")
     p.add_argument("--review-model", default="")
@@ -2609,19 +2850,100 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p.add_argument("--fix-harness", default="agy")
     p.add_argument("--fix-harness-command", default="")
     p.add_argument("--fix-model", default="")
+    p.add_argument("--fix-timeout", type=int, default=3600)
     p.add_argument("--max-stories", type=int, default=4)
     p.add_argument("--max-parallel", type=int, default=4)
     p.add_argument("--max-rounds", type=int, default=2)
     p.add_argument("--no-auto-fix", action="store_true")
     p.add_argument("--no-promote", action="store_true")
+    p.add_argument(
+        "--no-integration-pass",
+        action="store_true",
+        help="Skip the review of defects between the stories of the run",
+    )
     p.add_argument("--defer-tests", action="store_true")
     p.add_argument("--test-command", default="")
+    p.add_argument("--test-timeout", type=int, default=1800)
     p.add_argument("--lang", default="Português")
+    p.add_argument("--extra-rules", default="", help="Extra review rules of the repository")
     return p
+
+
+def _parse_provider_list(text: str) -> list[str | dict]:
+    if not text.strip().startswith("["):
+        return [p.strip() for p in text.split(",") if p.strip()]
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON provider list: {exc}") from exc
+
+
+def _find_run_output_dir(repo: Path, base_head: str, story_keys: Sequence[str]) -> Path:
+    """Find the default directory of the run that merged these stories.
+
+    The CLI does not know the epic key of the workflow run, for example
+    ``epics-all``. The base and the stories identify the run.
+    """
+    pattern = f"*/{base_head[:12]}/{RUN_METADATA_NAME}"
+    found = [
+        path.parent
+        for path in sorted(_review_output_root(repo).glob(pattern))
+        if set(story_keys) & set((load_run_metadata(path) or {}).get("story_keys", []))
+    ]
+    if len(found) > 1:
+        raise ValueError(
+            "more than one review run matches these stories; choose one with --output-dir: "
+            + ", ".join(map(str, found))
+        )
+    if found:
+        return found[0]
+    epics = sorted({_epic_prefix(k) for k in story_keys}, key=_natural_key)
+    epic_key = ("epic-" if len(epics) == 1 else "epics-") + "-".join(epics)
+    return default_review_output_dir(repo, epic_key, base_head)
+
+
+def _resolve_cli_run(
+    repo: Path, base_arg: str, output_arg: str, story_keys: Sequence[str]
+) -> tuple[str, str, dict | None]:
+    """Return ``(base, output dir, run metadata)`` of the run that the CLI continues."""
+    base = base_arg.strip()
+    if base:
+        base = branch_tip(repo, base) or ""
+        if not base:
+            raise ValueError(f"--base-head {base_arg!r} is not a commit of {repo}")
+    if output_arg:
+        out_dir = (repo / output_arg).resolve()
+    elif base:
+        out_dir = _find_run_output_dir(repo, base, story_keys)
+    else:
+        return "", "", None
+    path = out_dir / RUN_METADATA_NAME
+    metadata = load_run_metadata(path)
+    recorded = metadata["base_head"] if metadata else ""
+    if base and recorded and base != recorded:
+        raise ValueError(f"--base-head {base} differs from the base {recorded} in {path}")
+    return base or recorded, str(out_dir), metadata
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_cli_parser().parse_args(argv)
+    try:
+        cfg = _cli_config(args)
+    except ValueError as exc:
+        print(f"batch_review: error: {exc}", file=sys.stderr)
+        return 2
+    summary = execute_batch_review(cfg)
+    print(
+        f"Batch review complete: approved={len(summary['approved'])}/{summary['total_stories']} "
+        f"promoted={len(summary['promoted_done'])} report={summary['report_path']}"
+    )
+    return 0 if summary["all_approved"] else 1
+
+
+def _cli_config(args: argparse.Namespace) -> BatchReviewConfig:
+    """Build the review config; raise ``ValueError`` when the arguments or metadata are invalid."""
+    if REDACTED in args.test_command or REDACTED in args.extra_rules:
+        raise ValueError(f"replace {REDACTED} in --test-command and --extra-rules with the real value")
     repo = Path(args.repo).resolve()
 
     if args.stories.strip().lower() == "from-sprint-status":
@@ -2636,46 +2958,69 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         story_keys = [k.strip() for k in args.stories.split(",") if k.strip()]
 
-    raw_providers = [p.strip() for p in args.providers.split(",") if p.strip()] or None
+    base_head, output_dir, metadata = _resolve_cli_run(
+        repo, args.base_head, args.output_dir, story_keys
+    )
+    pass_pending = bool(metadata and _pass_is_pending(metadata))
+    integration_pass = not args.no_integration_pass
+    if not integration_pass:
+        if pass_pending:
+            print(
+                "batch_review: WARNING: the integration pass of this run is still pending, and "
+                "--no-integration-pass skips it",
+                file=sys.stderr,
+            )
+    elif not base_head and not pass_pending:
+        integration_pass = False
+        print(
+            "batch_review: WARNING: the integration pass does not run: no --base-head and no "
+            "base in the run metadata",
+            file=sys.stderr,
+        )
+
     pools, fallbacks = resolve_review_providers(
         review_harness=args.review_harness,
         review_model=args.review_model,
         review_harness_command=args.review_harness_command,
-        batch_review_providers=raw_providers,
+        batch_review_providers=_parse_provider_list(args.providers),
         review_fallback_harness=args.fallback_harness,
         review_fallback_model=args.fallback_model,
         review_fallback_command=args.fallback_harness_command,
         max_parallel=args.max_parallel,
     )
+    fallbacks += [
+        normalize_provider_spec(p, default_workers=args.max_parallel)
+        for p in _parse_provider_list(args.fallback_providers)
+    ]
 
-    cfg = BatchReviewConfig(
+    return BatchReviewConfig(
         repo_path=str(repo),
         story_keys=story_keys,
         sprint_status_path=args.sprint_status,
         implementation_artifacts_dir=args.impl_dir,
         target_branch=args.target,
-        run_base_head=args.base_head,
-        output_dir=args.output_dir,
+        run_base_head=base_head,
+        output_dir=output_dir,
         providers=pools,
         fallback_providers=fallbacks,
         fix_harness=args.fix_harness,
         fix_command=args.fix_harness_command,
         fix_model=args.fix_model,
+        fix_timeout=args.fix_timeout,
         max_stories_per_batch=args.max_stories,
         max_parallel=args.max_parallel,
         max_rounds=args.max_rounds,
         auto_fix=not args.no_auto_fix and args.max_rounds >= 2,
         defer_tests=args.defer_tests,
         test_command=args.test_command,
+        test_timeout=args.test_timeout,
         communication_language=args.lang,
+        extra_rules=args.extra_rules,
         promote_approved=not args.no_promote,
+        integration_pass=integration_pass,
+        integration_force=pass_pending,
+        integration_story_keys=list(metadata["story_keys"]) if metadata else [],
     )
-    summary = execute_batch_review(cfg)
-    print(
-        f"Batch review complete: approved={len(summary['approved'])}/{summary['total_stories']} "
-        f"promoted={len(summary['promoted_done'])} report={summary['report_path']}"
-    )
-    return 0 if summary["all_approved"] else 1
 
 
 if __name__ == "__main__":
