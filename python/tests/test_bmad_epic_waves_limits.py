@@ -170,3 +170,20 @@ def test_no_tmux_command_uses_a_bare_session_target():
     source = (Path(__file__).parents[1] / "src/the_edge_agent/cli.py").read_text()
     commands = re.findall(r"tmux (?:has-session|new-window|list-windows|kill-window) -t (\S)", source)
     assert commands and set(commands) == {"="}
+
+
+# --- the story cycle comes from the running code -----------------------------
+
+
+def test_a_venv_outside_the_checkout_uses_the_cycle_of_its_own_code(tmp_path, capsys):
+    """A fixed fallback path mixed the new engine with the story cycle of another checkout."""
+    repo = init_repo(tmp_path / "repo")
+    tea = tmp_path / "elsewhere/bin/tea"
+    tea.parent.mkdir(parents=True)
+    tea.touch()
+    out = run_node("bmad-epic-waves", "build_waves", {
+        "repo_path": str(repo), "epic_key": f"epic-{uuid.uuid4().hex[:6]}", "epic_num": 1, "dry_run": True,
+        "candidates": [{"key": "1-1-a", "title": "a", "epic_num": 1}], "deps": {"1-1-a": []}, "tea_bin": str(tea),
+    })
+    assert str(CYCLE.resolve()) in Path(out["dot_path"]).read_text()
+    assert f"Ciclo da story: {CYCLE.resolve()}" in capsys.readouterr().out

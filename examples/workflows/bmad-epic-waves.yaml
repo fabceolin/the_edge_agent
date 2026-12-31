@@ -1371,10 +1371,15 @@ nodes:
       _tea_home = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(tea_bin))))
       _default_subgraph = os.path.join(_tea_home, "examples", "workflows", "bmad-story-cycle.yaml")
       if not os.path.isfile(_default_subgraph):
-          _default_subgraph = "/home/ubuntu/src/the_edge_agent/examples/workflows/bmad-story-cycle.yaml"
+          # Venv fora do checkout: usa o ciclo do mesmo código que está rodando. Um caminho fixo
+          # misturaria duas versões sem aviso.
+          import the_edge_agent as _tea_pkg
+          _tea_home = os.path.realpath(os.path.join(os.path.dirname(_tea_pkg.__file__), "..", "..", ".."))
+          _default_subgraph = os.path.join(_tea_home, "examples", "workflows", "bmad-story-cycle.yaml")
       subgraph_path = state.get("subgraph_path") or _default_subgraph
       if not os.path.isabs(subgraph_path):
           subgraph_path = os.path.join(_tea_home, subgraph_path)
+      print(f"Ciclo da story: {subgraph_path}")
       skills_dir = state.get("skills_dir")
       if not skills_dir:
           for _rel in (".claude/skills", ".agent/skills", ".agents/skills"):
