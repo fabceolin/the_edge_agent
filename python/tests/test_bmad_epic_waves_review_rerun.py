@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from the_edge_agent import bmad_epic_waves_batch_review as mod
 from the_edge_agent.bmad_epic_waves_batch_review import BatchReviewConfig, ProviderSpec
@@ -62,6 +67,8 @@ def write_meta(h: Harness, **overrides) -> dict:
         "integration_head": "",
         **overrides,
     }
+    # A pass covers the whole run, unless a test says otherwise.
+    meta.setdefault("integration_covered", meta["story_keys"] if meta["integration_head"] else [])
     h.out.mkdir(parents=True, exist_ok=True)
     (h.out / META).write_text(json.dumps(meta), encoding="utf-8")
     return meta
@@ -147,8 +154,10 @@ def test_run_persists_metadata(h: Harness) -> None:
     h.run(max_rounds=1, run_base_head=h.base[:10])
     meta = read_meta(h.out)
     assert set(meta) == {
-        "base_head", "story_keys", "integration_open", "integration_pending", "integration_head"
+        "base_head", "story_keys", "integration_open", "integration_pending", "integration_head",
+        "integration_covered",
     }
+    assert meta["integration_covered"] == [A, B, C]
     assert meta["integration_head"] == git(h.repo, "rev-parse", "HEAD~1")  # before the promotion
     assert meta["base_head"] == h.base
     assert meta["story_keys"] == [A, B, C]
@@ -381,6 +390,7 @@ def test_cli_forces_pass_while_integration_findings_are_open(h: Harness, capture
     # The rerun closed the pass, and the list of the run did not shrink.
     assert read_meta(h.out) == {
         "integration_head": git(h.repo, "rev-parse", "HEAD~1"),
+        "integration_covered": [A, B, C],
         "base_head": h.base,
         "story_keys": [A, B, C],
         "integration_open": [],
@@ -547,6 +557,8 @@ def test_pending_pass_without_any_base_promotes_nothing(h: Harness) -> None:
         {"integration_open": ["x"]},
         {"integration_pending": "false"},
         {"integration_head": None},
+        {"integration_covered": None},
+        {"integration_covered": [1]},
     ],
 )
 def test_corrupt_metadata_is_an_error(h: Harness, capsys, content) -> None:
@@ -622,6 +634,287 @@ def test_cli_with_only_a_base_and_no_run_uses_the_epic_of_the_stories(h: Harness
     expected = mod.default_review_output_dir(h.repo, "epic-111", h.base)
     assert Path(captured[0].output_dir) == expected
     assert (expected / META).is_file()
+
+
+# ---------------------------------------------------------------------------
+# Runs that share a directory, and stories outside the recorded run
+# ---------------------------------------------------------------------------
+
+
+def _held_by_batch(*keys: str):
+    return lambda rnd, key: (
+        make_report([(SHORT[key], "CHANGES_REQUESTED", 0, 1, 0, "x")])
+        if key in keys
+        else approve(key)
+    )
+
+
+def _pass_over(*keys: str, findings: tuple = ()):
+    return lambda rnd, spec: (0, report(dict.fromkeys(keys, "APPROVED"), *findings), "")
+
+
+def test_open_finding_in_a_subdirectory_is_found_through_the_parent(h: Harness, capsys) -> None:
+    h.integration = lambda rnd, spec: (1, "", "429")
+    h.run(story_keys=[A, B], max_rounds=1)
+    second_base = head(h)
+    commit_file(h.repo, "delta.py", "D = 1\n", "second run")
+    h.integration = _pass_over(A, C, findings=(finding(A, C),))
+    second = h.run(story_keys=[C, A], run_base_head=second_base, max_rounds=1)
+    assert Path(second["report_path"]).parent == h.out / second_base[:12]
+    h.integration = _pass_over(A, B)
+    assert cli(h, "--base-head", h.base, stories=B) == 0
+    assert read_meta(h.out)["integration_pending"] is False
+
+    h.passes.clear()
+    h.integration = _pass_over(A, C, findings=(finding(A, C),))
+    assert cli(h, stories=C) == 1
+    assert len(h.passes) == 1 or read_meta(h.out / second_base[:12])["integration_pending"]
+    assert h.status()[C] == "review"
+    # Both runs hold A: only a base identifies one of them.
+    capsys.readouterr()
+    assert cli(h, stories=A) == 2
+    err = capsys.readouterr().err
+    listed = err.strip().rsplit(": ", 1)[1].split(", ")
+    assert set(listed) == {str(h.out), str(h.out / second_base[:12])}
+    assert "--base-head" in err
+    assert cli(h, "--base-head", second_base, stories=A) == 1
+    assert h.status()[A] == "review"
+
+
+def test_corrupt_file_in_a_subdirectory_is_an_error(h: Harness, capsys) -> None:
+    write_meta(h)
+    path = h.out / "abc" / META
+    path.parent.mkdir()
+    path.write_text("{", encoding="utf-8")
+    assert cli(h) == 2
+    assert str(path) in capsys.readouterr().err
+    assert h.batches == []
+
+
+@pytest.mark.parametrize("recorded", [[A, B], [A]])
+@pytest.mark.parametrize("workflow", [True, False])
+def test_story_outside_the_recorded_run_makes_the_pass_due(
+    h: Harness, recorded: list[str], workflow: bool
+) -> None:
+    covered = recorded if len(recorded) > 1 else []
+    write_meta(h, story_keys=recorded, integration_head=head(h) if covered else "")
+    h.integration = _pass_over(*recorded, C, findings=(finding(C),))
+    if workflow:
+        h.run(story_keys=[C], max_rounds=1)
+    else:
+        assert cli(h, stories=C) == 1
+    assert len(h.passes) == 1
+    assert h.status()[C] == "review"
+    h.integration = _pass_over(*recorded, C)
+    commit_file(h.repo, "gamma.py", "C = 2\n", "fix")
+    assert cli(h, stories=C) == 0
+    assert read_meta(h.out)["integration_covered"] == [*recorded, C]
+
+
+def test_request_with_one_story_outside_the_recorded_run_makes_the_pass_due(h: Harness) -> None:
+    write_meta(h, story_keys=[A, B], integration_head=head(h))
+    assert cli(h, "--max-stories", "4", stories=f"{B},{C}") == 1  # the fake batch knows one story
+    assert len(h.passes) == 1
+
+
+def test_disabled_pass_over_an_outside_story_becomes_pending(h: Harness, capsys) -> None:
+    write_meta(h, story_keys=[A, B], integration_head=head(h))
+    assert cli(h, "--no-integration-pass", stories=C) == 0
+    assert "integration pass" in capsys.readouterr().err
+    assert read_meta(h.out)["integration_pending"] is True
+
+
+def test_story_of_a_replaced_record_does_not_skip_the_pass(h: Harness) -> None:
+    h.batch = _held_by_batch(B)
+    h.integration = _pass_over(A, B)
+    h.run(story_keys=[A, B], max_rounds=1)
+    second_base = head(h)
+    commit_file(h.repo, "gamma.py", "C = 2\n", "second run")
+    h.batch = lambda rnd, key: approve(key)
+    h.run(story_keys=[C], run_base_head=second_base, max_rounds=1)
+    assert read_meta(h.out)["story_keys"] == [C]
+    commit_file(h.repo, "beta.py", "B = 2\n", "fix of B")
+    h.passes.clear()
+    h.integration = _pass_over(B, C, findings=(finding(B),))
+    assert cli(h, stories=B) == 1
+    assert len(h.passes) == 1
+    assert h.status()[B] == "review"
+
+
+@pytest.mark.parametrize("workflow", [True, False])
+def test_changed_file_with_a_name_that_is_not_utf8_makes_the_pass_due(
+    h: Harness, workflow: bool
+) -> None:
+    write_meta(h, integration_head=head(h))
+    try:
+        Path(os.fsdecode(os.fsencode(h.repo) + b"/caf\xe9.py")).write_text("X = 1\n")
+    except OSError:
+        pytest.skip("the file system accepts only UTF-8 names")
+    git(h.repo, "add", "caf*.py")
+    git(h.repo, "commit", "-m", "latin-1 name")
+    if workflow:
+        assert h.run(story_keys=[A], max_rounds=1)["promoted_done"] == [A]
+    else:
+        assert cli(h) == 0
+    assert len(h.passes) == 1
+
+
+def test_git_failure_in_the_check_makes_the_pass_due(h: Harness, monkeypatch) -> None:
+    meta = write_meta(h, integration_head="1" * 40)
+    monkeypatch.setattr(mod, "is_ancestor", lambda *a: True)
+    assert mod.integration_pass_is_due(h.repo, meta, SS, [A]) is True
+
+
+# ---------------------------------------------------------------------------
+# Property: no story reaches done without its integration verdict
+# ---------------------------------------------------------------------------
+
+KEYS = (A, B, C)
+_SUBSETS = [{A}, {B}, {C}, {A, B}, {A, C}, {B, C}, {A, B, C}]
+# A valid clean pass, a failed one, or the stories that an open finding names.
+_PASS = st.sampled_from(["ok", "ok", "ok", "fail", {A}, {C}, {A, B}])
+_REVIEW = {
+    "stories": st.sampled_from(_SUBSETS),
+    "held": st.sampled_from([set(), set(), *_SUBSETS]),  # rejected by their batch in round 1
+    "passes": st.tuples(_PASS, _PASS),
+    "rounds": st.sampled_from([1, 1, 2]),
+}
+_RUN = st.fixed_dictionaries({"op": st.just("run"), "base": st.integers(0, 2), **_REVIEW})
+_RERUN = st.fixed_dictionaries(
+    {"op": st.just("rerun"), "base": st.sampled_from([None, None, 0, 1]), **_REVIEW}
+)
+_CODE = st.fixed_dictionaries({"op": st.just("code"), "story": st.sampled_from(KEYS)})
+_STATUS = st.just({"op": "status"})
+_STEP = st.sampled_from([_RERUN, _RERUN, _RUN, _CODE, _STATUS]).flatmap(lambda step: step)
+
+
+@pytest.fixture(scope="module")
+def repo_template(tmp_path_factory) -> Harness:
+    return Harness(tmp_path_factory.mktemp("template"))
+
+
+def _check_sequence(template: Harness, count: int, explicit_dir: bool, steps: list[dict]) -> None:
+    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as mp:
+        h = object.__new__(Harness)
+        h.__dict__.update(template.__dict__, passes=[], batches=[], fix_prompts=[])
+        h.repo, h.out = Path(tmp).resolve() / "repo", Path(tmp).resolve() / "out"
+        shutil.copytree(template.repo, h.repo)
+        keys = KEYS[:count]
+        bases = [h.base]
+        verdicts: list[tuple[str, set[str], set[str]]] = []  # (HEAD, covered, with a finding)
+        now: dict = {}
+        recorded: set[str] = set()  # stories of the runs with metadata
+        mp.setattr(tempfile, "tempdir", tmp)
+
+        def integration(rnd, spec):
+            outcome = now["passes"][rnd - 1]
+            if outcome == "fail":
+                return 1, "", "429"
+            covered = {k for k in KEYS if k in h.passes[-1][2]}
+            opened = covered & outcome if isinstance(outcome, set) else set()
+            verdicts.append((head(h), covered, opened))
+            findings = [finding(*sorted(opened))] if opened else []
+            return 0, report(dict.fromkeys(covered, "APPROVED"), *findings), ""
+
+        h.integration = integration
+        h.batch = lambda rnd, key: _held_by_batch(*(now["held"] if rnd == 1 else ()))(rnd, key)
+        mp.setattr(mod, "default_review_runner", lambda s, p, r, b, a, round_dir=None: h.review(s, p, r, b, a))
+        mp.setattr(mod, "default_fix_runner", lambda n, m, p, r, t, command="": h.fix(n, m, p, r, t))
+
+        def has_verdict(story: str) -> bool:
+            """The last valid pass over the story is clean on it, and no code changed since."""
+            covering = [v for v in verdicts if story in v[1]]
+            if not covering:
+                return False
+            reviewed, _, opened = covering[-1]
+            changed = git(h.repo, "diff", "--name-only", reviewed, "HEAD").splitlines()
+            return story not in opened and set(changed) <= {SS}
+
+        for number, now in enumerate(steps):
+            if now["op"] == "code":
+                commit_file(h.repo, f"{now['story']}.py", f"N = {number}\n", "code")
+                bases.append(head(h))
+                continue
+            if now["op"] == "status":
+                text = (h.repo / SS).read_text(encoding="utf-8")
+                commit_file(h.repo, SS, f"{text}# {number}\n", "chore(sprint)")
+                continue
+            before = {k for k in keys if h.status()[k] == "done"}
+            left = [k for k in keys if k not in before]
+            stories = [k for k in left if k in now["stories"]] or left
+            if now["op"] == "run" and len(stories) < 2:
+                stories = left  # a run of one story needs no pass
+            if not stories or (now["op"] == "run" and len(stories) < 2):
+                continue
+            out = str(h.out) if explicit_dir else ""
+            has_base = now["base"] is not None
+            # The CLI has no recorded run to continue, and starts one of one story
+            # or without a base: neither needs the pass.
+            exempt = not (out or recorded & set(stories)) and (len(stories) < 2 or not has_base)
+            if out or has_base:
+                recorded |= set(stories)
+            if now["op"] == "run":
+                base = bases[now["base"] % len(bases)]
+                h.run(
+                    story_keys=stories, run_base_head=base, output_dir=out, max_rounds=now["rounds"],
+                    merged_tips={},
+                )
+            else:
+                argv = ["--repo", str(h.repo), "--stories", ",".join(stories), "--providers", "claude"]
+                argv += ["--max-stories", "1", "--max-rounds", str(now["rounds"])]
+                argv += ["--output-dir", out] if out else []
+                if has_base:
+                    argv += ["--base-head", bases[now["base"] % len(bases)]]
+                mod.main(argv)
+            for story in (k for k in keys if h.status()[k] == "done" and k not in before):
+                assert exempt or has_verdict(story), f"{story} reached done without a verdict in step {number}"
+
+
+FIRST_RUN = st.fixed_dictionaries({"op": st.just("run"), "base": st.just(0), **_REVIEW})
+
+
+@settings(
+    max_examples=100,
+    deadline=None,
+    derandomize=True,
+    database=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+)
+@given(
+    count=st.sampled_from([3, 2, 3]),
+    explicit_dir=st.booleans(),
+    first=FIRST_RUN,
+    rest=st.lists(_STEP, min_size=2, max_size=6),
+)
+def test_no_story_is_done_without_a_verdict_on_the_current_code(
+    repo_template: Harness, count: int, explicit_dir: bool, first: dict, rest: list[dict]
+) -> None:
+    _check_sequence(repo_template, count, explicit_dir, [first, *rest])
+
+
+@pytest.mark.xfail(strict=True, reason="a run does not read the open findings of another run")
+def test_known_gap_finding_of_another_run_that_the_user_did_not_choose(
+    repo_template: Harness,
+) -> None:
+    """Two runs hold A. The second one has an open finding on A, and --base-head picks the first."""
+
+    def review(op: str, base: int, stories: set, held: set = frozenset(), outcome="ok") -> dict:
+        passes = (outcome, outcome)
+        return dict(op=op, base=base, stories=stories, held=held, passes=passes, rounds=1)
+
+    _check_sequence(
+        repo_template,
+        3,
+        False,
+        [
+            review("run", 0, {A, B}, outcome="fail"),
+            {"op": "code", "story": C},
+            {"op": "status"},
+            review("rerun", 0, {A, B}, held={A, B}),
+            review("run", 1, {A, C}, outcome={A}),
+            review("rerun", 0, {A}),
+        ],
+    )
 
 
 def test_halted_epic_is_closed_by_the_printed_command(h: Harness) -> None:
