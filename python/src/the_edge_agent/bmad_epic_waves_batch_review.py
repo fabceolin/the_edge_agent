@@ -412,6 +412,10 @@ def snapshot_git_tree(
     return TreeSnapshot(head=head, status_lines=status_lines, diff_sha256=diff_hash)
 
 
+def _dirty_paths(snapshot: TreeSnapshot) -> list[str]:
+    return sorted(line[3:].strip().strip('"') for line in snapshot.status_lines)
+
+
 def tree_mutated(before: TreeSnapshot, after: TreeSnapshot) -> tuple[bool, str]:
     """Return ``(mutated, reason)`` comparing two snapshots."""
     reasons: list[str] = []
@@ -641,6 +645,19 @@ Check BOTH:
 2. The fix commit did NOT introduce any new CRITICAL, HIGH, or blocking MEDIUM defect or regression in these stories.
 """
 
+    prior_rule = prior_section = ""
+    if round_num > 1 and prior_findings:
+        prior_rule = (
+            " Um achado anterior que continua no HEAD é um achado aberto: relate-o de novo aqui."
+            " Um achado corrigido vai só na seção `## Verificação dos Achados Anteriores`."
+        )
+        prior_section = """
+## Verificação dos Achados Anteriores
+
+(Uma linha para cada achado anterior corrigido. Não ponha aqui um achado ainda aberto.)
+- [<story_id>] Título curto: CORRIGIDO, <prova com `caminho/arquivo:linha`>
+"""
+
     suite_section = f"\n## CURRENT SUITE STATUS\n{suite_status_note}\n" if suite_status_note else ""
     extra_section = f"\n## REPOSITORY-SPECIFIC SAFETY RULES\n{extra_rules.strip()}\n" if extra_rules.strip() else ""
     expected_ids = ", ".join(f"`{s.short_id}`" for s in batch.stories)
@@ -684,13 +701,14 @@ Review EVERY story in this batch ({expected_ids}) against the ACTUAL code curren
 ## Achados Verificados
 
 (Se não houver nenhum achado CRITICAL/HIGH/MEDIUM verificado, escreva exatamente: `Nenhum achado CRITICAL, HIGH ou MEDIUM verificado no HEAD.`.)
+(Cada `###` desta seção é exatamente um achado aberto, e a tabela conta os mesmos achados. Não use `###` para notas ou verificações.{prior_rule})
 
 Para cada achado:
 ### [CRITICAL|HIGH|MEDIUM] [<story_id>] Título curto — `caminho/arquivo:linha`
 - **Prova no HEAD:** <o que está literalmente no código atual>
 - **Impacto:** <falha real em produção / violação de AC / segurança>
 - **Correção cirúrgica:** <o que mudar em 1-3 linhas>
-"""
+{prior_section}"""
 
 
 def build_integration_review_prompt(
@@ -892,21 +910,67 @@ _FINDING_HEADING_RE = re.compile(
 _FINDINGS_HEADER_RE = re.compile(
     r"^##\s+(?:achados(?:\s+verificados\b|\s*:?\s*$)|verified\s+findings\b|findings\b)", re.I
 )
-_BRACKET_SEVERITY = r"[*_]*\[\s*[*_`]*(?:CRITICAL|HIGH|MEDIUM)[*_`]*\s*\]"
-# A finding in another style: any heading, list item or bold text that starts with a
-# severity in brackets, also after a number.
-_FINDING_LIKE_RE = re.compile(
-    rf"^(?:#{{1,6}}\s+|[-*+]\s+|\d+[.)]\s+)*{_BRACKET_SEVERITY}", re.I
+_SEVERITY = r"(?:CRITICAL|HIGH|MEDIUM|CR[IÍ]TIC[OA]|ALT[OA]|M[EÉ]DI[OA])"
+_STORY_ID = r"`?\d[\w.]*-\w[\w.-]*`?"
+# What can come before the severity: heading, list, table and symbol marks, the word
+# "finding", and the story.
+_LINE_MARKS_RE = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|\|\s*|[^\w\s\[\]()`'\"<>|#*+-]+\s*)*")
+_FINDING_LABEL = (
+    r"(?:(?:achado|finding|issue|bug|defeito|problema)\b\s*#?\d*\s*[:.)—–-]?\s*)?"
 )
-# Headings of level 3 that are not findings: the "no finding" sentence, and the
-# labels of the prompt used as sub-headings inside a finding.
-_NO_FINDING_HEADING_RE = re.compile(
-    r"^###\s+[*_]*(?:nenhum\s+achado|sem\s+achados|no\s+(?:verified\s+)?findings?)\b", re.I
+# A severity in brackets, or a severity with a delimiter or a story beside it. Prose
+# such as "HIGH is the log level" or "High availability" has none of them.
+_FINDING_START_RE = re.compile(
+    rf"^{_FINDING_LABEL}(?:"
+    rf"(?:\[?{_STORY_ID}\]?\s*[:,—–-]?\s*)?[\[(]\s*`?{_SEVERITY}`?\s*(?:[^\w\s\])][^\])]*)?[\])]"
+    rf"|\[?(?:story\s+)?{_STORY_ID}\]?\s*[:,—–-]?\s*{_SEVERITY}\b"
+    rf"|{_SEVERITY}(?:\s*[:—–(\[]|\s+-\s|\s+{_STORY_ID})"
+    r")",
+    re.I,
 )
-_FINDING_LABEL_HEADING_RE = re.compile(
-    r"^###\s+[*_]*(?:prova|evid[eê]ncia|impacto|corre[cç][aã]o|proof|evidence|impact|fix)\b", re.I
+# A heading can have no delimiter: "### HIGH Leak in the log".
+_FINDING_START_HEADING_RE = re.compile(
+    rf"^{_SEVERITY}\s+(?!(?i:findings?|achados?|issues?|severity|severidade)\b)\w"
+)
+# "HIGH: 0" and "HIGH: none" count findings, they are not findings.
+_FINDING_TALLY_RE = re.compile(
+    rf"^[\[(]?{_SEVERITY}[\])]?[\s:—–(-]*(?:\d+|none|nenhum[a]?|n/a|(?:no|sem)(?=\s))?"
+    rf"(?:\s*(?:open|verified|findings?|defects?|achados?|defeitos?))*[\s).;,|]*(?:$|{_SEVERITY}\b)",
+    re.I,
+)
+_FIXED = r"(?:FIXED|RESOLVED|ADDRESSED|CORRIGID[OA]S?|RESOLVID[OA]S?|SANAD[OA]S?)"
+# The status of a finding: right after a delimiter, and not the start of other text,
+# as in "timeout: fixed value ignores the setting".
+_FIXED_RE = re.compile(
+    r"(?:[:—–|()\]✅]|\s-)\s*(?:(?:confirmed|confirmad[oa]|verified|verificad[oa]|now|already|j[áa]|fully|totalmente)\s+)?"
+    rf"{_FIXED}(?=\s*(?:$|[.,;:!()|\]—–`✅]|(?:at|in|on|by|em|no|na|nos|nas|por|pel[oa]|via)\b))",
+    re.I,
+)
+_NOT_FIXED_RE = re.compile(
+    rf"\b(?:n[ãa]o|not|never|nunca|ainda|still|yet|partial\w*|parcial\w*)\s+(?:\w+\s+){{0,2}}?{_FIXED}"
+    r"|\b(?:still|ainda|remains?|continua)\s+(?:est[áa]\s+)?(?:open|present|broken|abert[oa]|presente)"
+    rf"|\b{_FIXED}\b[^.]{{0,60}}\b(?:only|apenas|só|somente|mas|but|except|exceto|partial\w*|parcial\w*|volta)\b",
+    re.I,
 )
 _FENCE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+
+
+def _is_unread_finding(line: str) -> bool:
+    """True when ``line`` starts like a finding and does not say that it is fixed.
+
+    The caller already knows that the line is not a finding heading of the format.
+    """
+    text = line.strip()
+    marks = _LINE_MARKS_RE.match(text).group(0)
+    text = text[len(marks):].replace("*", "").strip()
+    starts = _FINDING_START_RE.match(text) or (
+        "#" in marks and _FINDING_START_HEADING_RE.match(text)
+    )
+    if not starts or _FINDING_TALLY_RE.match(text):
+        return False
+    if line.expandtabs(4).startswith("    ") and text[0] not in "[(":
+        return False  # indented code
+    return not _FIXED_RE.search(text) or bool(_NOT_FIXED_RE.search(text))
 
 
 def _clean_cell(cell: str) -> str:
@@ -949,9 +1013,10 @@ def parse_batch_review_report(
 ) -> ParsedBatchReport:
     """Parse ``## Veredito por Story`` and ``## Achados Verificados`` fail-closed.
 
-    A line of the findings section that looks like a finding, and that this parser
-    cannot assign to a story, goes to ``unread_findings`` and makes the report invalid.
-    Quoted code is not a finding.
+    ``unread_findings`` makes the report invalid. It gets each line of the findings
+    section that starts like an open finding and has another format, and each story with
+    more findings in the table than in the text. Notes, fixed findings and quoted code
+    are not findings.
     """
     stories_by_key = {s.key.lower(): s for s in batch.stories}
     stories_by_short = {s.short_id.lower(): s for s in batch.stories}
@@ -978,15 +1043,6 @@ def parse_batch_review_report(
             unread.extend(unread_in_fence)
         fence = ""
         unread_in_fence.clear()
-
-    def _is_unread_finding(line: str, text: str) -> bool:
-        if _FINDING_LIKE_RE.match(text):
-            return True
-        if line.expandtabs(4).startswith("    "):
-            return False  # indented code
-        if not re.match(r"^###(?!#)", text) or _NO_FINDING_HEADING_RE.match(text):
-            return False
-        return not (current_finding_header and _FINDING_LABEL_HEADING_RE.match(text))
 
     def _flush_finding() -> None:
         nonlocal current_finding_header, current_finding_body
@@ -1023,7 +1079,7 @@ def parse_batch_review_report(
             in_findings_section = True
             continue
         if stripped.startswith("## ") and not (
-            in_findings_section and (fence or _FINDING_LIKE_RE.match(stripped))
+            in_findings_section and (fence or _is_unread_finding(line))
         ):
             _flush_finding()
             _close_findings()
@@ -1088,7 +1144,8 @@ def parse_batch_review_report(
                     current_finding_body = []
                 else:
                     warnings.append(f"finding heading references unknown story {story_tok!r}")
-                    (unread_in_fence if fence else unread).append(stripped)
+                    if _is_unread_finding(line):
+                        (unread_in_fence if fence else unread).append(stripped)
                 continue
             mark = _FENCE_RE.match(stripped)
             if fence:
@@ -1096,17 +1153,22 @@ def parse_batch_review_report(
                 if closes:
                     fence = ""
                     unread_in_fence.clear()
-                elif _is_unread_finding(line, stripped):
+                elif _is_unread_finding(line):
                     unread_in_fence.append(stripped)
             elif mark:
                 fence = mark[1]
-            elif _is_unread_finding(line, stripped):
+            elif _is_unread_finding(line):
                 unread.append(stripped)
             if current_finding_header is not None:
                 current_finding_body.append(line)
 
     _flush_finding()
     _close_findings()
+    # The severities can differ: the table then disagrees with the text, but no finding is lost.
+    for k, v in raw_verdicts.items():
+        counted, read = v.critical + v.high + v.medium, sum(f.story_key == k for f in findings)
+        if counted > read:
+            unread.append(f"{v.short_id}: the table counts {counted} findings, the text has {read}")
     warnings.extend(f"unreadable finding in {batch.batch_id}: {text:.160}" for text in unread)
 
     # Cross-check: any CRITICAL/HIGH finding heading overrides an accidental APPROVED row.
@@ -2415,6 +2477,9 @@ def render_consolidated_report(summary: dict) -> str:
     ]
     if summary.get("halt_reason"):
         lines.extend([f"> **Atenção (fail-closed):** {summary['halt_reason']}", ""])
+    if summary.get("dirty_at_start"):
+        paths = ", ".join(f"`{p}`" for p in summary["dirty_at_start"])
+        lines.extend([f"> **Arquivos não commitados no início deste review:** {paths}", ""])
 
     lines.extend([
         "## Veredito Final por Story",
@@ -2573,6 +2638,7 @@ def execute_batch_review(
             "suite_green": None,
             "verified_head": "",
             "halt_reason": "",
+            "dirty_at_start": [],
             "rerun_command": "",
         }
 
@@ -2769,6 +2835,11 @@ def execute_batch_review(
             flush=True,
         )
 
+    # An edit that is already here is not a mutation, but every reviewer reads it.
+    dirty_at_start = _dirty_paths(snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes))
+    if dirty_at_start:
+        print(f"batch_review: uncommitted files at the start: {', '.join(dirty_at_start)}", flush=True)
+
     pending_story_keys = [s.key for s in stories]
     prior_findings: list[ReviewFinding] = [_open_finding(f) for f in open_before]
     fix_commit_range = ""
@@ -2893,7 +2964,11 @@ def execute_batch_review(
         rounds_log.append(round_summary)
 
         if mutated:
-            halt_reason = f"read-only reviewer mutated working tree in round {round_num}: {mut_reason}"
+            halt_reason = (
+                f"read-only reviewer mutated working tree in round {round_num}: {mut_reason}. "
+                "Discard or commit the edit of the reviewer before you repeat the review: "
+                "the next review reads the files as they are"
+            )
             print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
             break
 
@@ -3173,6 +3248,7 @@ def execute_batch_review(
         "verified_head": verified_head,
         "final_head": final_head,
         "halt_reason": halt_reason,
+        "dirty_at_start": dirty_at_start,
         "rerun_command": (
             render_rerun_command(
                 replace(config, run_base_head=metadata["base_head"]), out_dir, still_pending_review

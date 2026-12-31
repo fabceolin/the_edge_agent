@@ -198,6 +198,7 @@ Com stories pendentes, o relatório tem a seção **Repetir o Review**.
 
 1. Leia os achados no relatório.
 2. Corrija o código e commite no branch alvo.
+   Se o review parou porque um revisor alterou o repositório, leia a edição com `git status` e `git diff`. Descarte a edição ou commite, antes de repetir. O próximo review lê os arquivos como estão.
 3. Confira que nenhuma execução está ativa no repositório. O comando avulso não usa o lock do workflow.
 4. Execute o comando da seção. Ele já tem as stories pendentes, a base, o diretório e as opções.
 5. Se o comando tem `[REDACTED]`, preencha o valor antes. A CLI recusa esse texto.
@@ -218,6 +219,8 @@ A CLI procura o registro que contém essas stories. Se houver mais de um, ela pe
 **Sem um registro correspondente e sem `--base-head`, a CLI avisa, pula o passe de integração e pode promover as stories.** Passe em `--base-head` o commit anterior ao primeiro merge. Com essa base, o passe roda só se houver mais de um lote.
 
 O código de saída é `0` com tudo aprovado, `1` com pendências e `2` com argumentos ou registro inválidos.
+
+Se o review começa com arquivos não commitados, o relatório lista os caminhos em uma linha no início.
 
 Um lote é reaproveitado quando a repetição usa o mesmo diretório, a mesma rodada e o mesmo `HEAD`, e só se todas as condições valem:
 
@@ -378,7 +381,8 @@ Acrescente estes campos à entrada:
 | --- | --- |
 | Um revisor altera o repositório | O review para e não promove nenhuma story. Nenhum relatório da rodada é reaproveitado. Arquivos que já estavam sujos não contam. |
 | Resposta incompleta ou contraditória | Uma story omitida vira `MISSING`. Um `APPROVED` com achado `CRITICAL` ou `HIGH` vira `CHANGES_REQUESTED`. |
-| Achado que o workflow não consegue ler | A resposta é inválida, e o próximo provider roda. O relatório cita a linha e o arquivo da resposta. |
+| Achado aberto que o workflow não consegue ler | A resposta é inválida, e o próximo provider roda. O relatório cita a linha e o arquivo da resposta. Notas e achados marcados como corrigidos não invalidam a resposta. |
+| Tabela com mais achados que o texto | A resposta é inválida, porque um achado se perdeu. |
 | `APPROVED` com achado `MEDIUM` | A story é promovida. O relatório lista o achado em "Achados que Não Bloquearam". |
 | Todos os providers de um lote falham | As stories do lote ficam com `ERROR` e em `review`. |
 | Passe de integração devido e sem resposta válida | O review para e não promove nenhuma story. |

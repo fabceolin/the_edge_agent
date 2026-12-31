@@ -155,8 +155,9 @@ OK_ROWS = [(SHORT[A], "APPROVED", 0, 0, 0, "ok"), (SHORT[B], "APPROVED", 0, 0, 0
 GOOD = "### [MEDIUM] [111-2] Falta teste — `alpha.py:1`\n- **Prova no HEAD:** `A = 1`\n"
 
 
-def parse(findings: str):
-    return parse_batch_review_report(make_report(OK_ROWS, findings), BATCH)
+def parse(findings: str, medium: int = 0):
+    rows = [(SHORT[A], "APPROVED", 0, 0, medium, "ok"), OK_ROWS[1]]
+    return parse_batch_review_report(make_report(rows, findings), BATCH)
 
 
 @pytest.mark.parametrize("line", [
@@ -165,7 +166,29 @@ def parse(findings: str):
     "### [HIGH] [111-2, 111-3] Vazamento",
     "### [HIGH] [999-9] Story desconhecida",
     "### [ALTO] [111-2] Vazamento",
-    "### Problema na story 111-2",
+    "### 2. HIGH: Vazamento",
+    "### Achado 1: [HIGH] Vazamento",
+    "### CRÍTICO: Vazamento",
+    "### 111-2: HIGH — Vazamento",
+    "### HIGH Vazamento de segredo",
+    "**HIGH** — Vazamento",
+    "**ALTO:** Vazamento",
+    "- HIGH: Vazamento",
+    "- **[111-2 HIGH, vazamento]** O segredo vai para o log.",
+    "- Médio - Vazamento",
+    "- HIGH: Nenhum lock protege a fila",
+    "- HIGH: No tenant check",
+    "| [HIGH] Vazamento | aberto |",
+    # Not fixed, or only a part of it.
+    "**[HIGH] [111-2] Vazamento — NÃO CORRIGIDO.**",
+    "**[HIGH] [111-2] Vazamento — not fixed.**",
+    "**[HIGH] [111-2] Vazamento — not yet resolved**",
+    "**[HIGH] [111-2] Vazamento — PARCIALMENTE CORRIGIDO.**",
+    "**[HIGH] [111-2] Vazamento — FIXED only in the API path.**",
+    "**[HIGH] [111-2] Vazamento — CORRIGIDO na API, mas ainda aberto na CLI.**",
+    "**[HIGH] [111-2] Vazamento — a ser corrigido**",
+    "**[HIGH] [111-2] Erro já corrigido volta a ocorrer**",
+    "- [HIGH] [111-2] Timeout: fixed value ignores the setting",
     "#### [HIGH] [111-2] Vazamento",
     "## [HIGH] [111-2] Vazamento",
     "**[HIGH] [111-2] Vazamento** (`alpha.py:1`)",
@@ -192,11 +215,51 @@ def test_finding_that_cannot_be_read_makes_the_answer_invalid(line: str, before:
     (GOOD + "A linha `### [HIGH] x` está no arquivo.\n> ### [HIGH] citado\n", 1),
     (GOOD + "- **Impacto:** o log mostra [HIGH] sem contexto.\n- **HIGH** é o nível do log.\n", 1),
     ("### CRITICAL 111-3 Sem colchetes — `beta.py:2`\nx\n", 1),
+    # Notes and recaps of fixed findings, in the shapes of real answers.
+    ("### Verification of prior findings at HEAD `abc1234`\nAll good.\n", 0),
+    ("### Notas de verificação (sem achado, para rastreabilidade)\n- `alpha.py:1` lido.\n", 0),
+    ("### Verification of the prior HIGH — CONFIRMED FIXED\n### Other checks (no defect)\n", 0),
+    ("### Prior finding verification — [HIGH] [111-2] Segredo no log\nFixed in `alpha.py:1`.\n", 0),
+    ("### Problema antigo da story 111-2\nNão existe mais.\n", 0),
+    ("### High availability checked at HEAD\nNo defect.\n", 0),
+    ("**[HIGH] [111-2] Segredo no log — CORRIGIDO.** O filtro ainda roda antes do log.\n", 0),
+    ("**[HIGH] [111-2] Segredo no `log`** — CORRIGIDO.\n", 0),
+    ("- **[HIGH] Segredo no log: corrigido.**\n- **[MEDIUM] Teste ausente: resolvido.**\n", 0),
+    ("- **[111-2 HIGH, segredo no `log`]** — Fixed at `alpha.py:1`.\n", 0),
+    ("- **[111-2 MEDIUM, teste ausente]** — Addressed. The test now runs.\n", 0),
+    ("- ✅ [HIGH] [111-2] Segredo no log (RESOLVED)\n", 0),
+    ("| [HIGH] Segredo no log | CORRIGIDO | `alpha.py:1` |\n", 0),
+    ("**Conferido:** nada muda.\n- Alta carga não muda o resultado.\n", 0),
+    ("- CRITICAL: 0\n- HIGH: nenhum\n- MEDIUM: no findings\n", 0),
+    (GOOD + "### Observações sem severidade\n- **HIGH** é o nível do log.\n", 1),
 ])
 def test_ordinary_reports_stay_valid(text: str, count: int) -> None:
-    parsed = parse(text)
+    parsed = parse(text, medium=text.count(GOOD))
     assert parsed.is_valid, parsed.warnings
     assert len(parsed.findings) == count
+
+
+@pytest.mark.parametrize("text", [
+    "Há um vazamento em `alpha.py:1`, descrito só em texto.",
+    "| HIGH | Vazamento |",
+    "**Problema:** vazamento\n- Severidade: média",
+])
+@pytest.mark.parametrize("verdict, medium", [("APPROVED", 1), ("CHANGES_REQUESTED", 1), ("BLOCKED", 1)])
+def test_table_with_more_findings_than_the_text_is_invalid(text, verdict, medium) -> None:
+    rows = [(SHORT[A], verdict, 0, 0, medium, "x"), OK_ROWS[1]]
+    parsed = parse_batch_review_report(make_report(rows, text), BATCH)
+    assert not parsed.is_valid
+    assert any("111-2" in u and "1" in u for u in parsed.unread_findings)
+
+
+@pytest.mark.parametrize("rows", [
+    # The reviewer disagrees with its own severity, or did not count: no text is lost.
+    [(SHORT[A], "CHANGES_REQUESTED", 0, 1, 0, "x"), OK_ROWS[1]],
+    [(SHORT[A], "CHANGES_REQUESTED", 0, 0, 0, "x"), OK_ROWS[1]],
+])
+def test_loose_count_without_a_lost_finding_stays_valid(rows) -> None:
+    parsed = parse_batch_review_report(make_report(rows, GOOD), BATCH)
+    assert parsed.is_valid and len(parsed.findings) == 1
 
 
 def test_whole_answer_inside_a_fence_is_still_read() -> None:
@@ -238,6 +301,49 @@ def test_unreadable_finding_of_the_only_provider_is_reported(h: Harness) -> None
     text = Path(summary["report_path"]).read_text(encoding="utf-8")
     assert "## Lotes sem Resposta Válida" in text and "1. [HIGH] [111-2] Vazamento" in text
     assert list((h.out / "round-1").glob("B01-*.out"))
+
+
+PRIOR_SECTION = "## Verificação dos Achados Anteriores"
+
+
+@pytest.mark.parametrize("place", ["findings section", "own section"])
+def test_second_round_with_verification_notes_promotes(h: Harness, place: str) -> None:
+    notes = "### Verificação dos achados da rodada 1\n**[HIGH] [111-2] Segredo no log — CORRIGIDO.** `alpha.py:1`\n"
+    if place == "own section":
+        notes = f"Nenhum achado.\n\n{PRIOR_SECTION}\n\n- [111-2] Segredo no log: CORRIGIDO, `alpha.py:1`\n"
+
+    def answer(rnd: int, key: str) -> str:
+        if rnd == 1:
+            return make_report([(SHORT[A], "CHANGES_REQUESTED", 0, 1, 0, "x")], "### [HIGH] [111-2] Segredo no log — `alpha.py:1`\nx")
+        return make_report([(SHORT[A], "APPROVED", 0, 0, 0, "ok")], notes)
+
+    h.batch = answer
+    summary = h.run(story_keys=[A], integration_pass=False)
+    assert summary["promoted_done"] == [A] and summary["errored"] == []
+    first, second = (prompt for _, _, prompt in h.batches)
+    assert PRIOR_SECTION not in first and PRIOR_SECTION in second
+    assert second.index("## Achados Verificados") < second.index(PRIOR_SECTION)
+    assert all("exatamente um achado aberto" in p for p in (first, second))
+
+
+def test_halt_after_a_mutation_and_the_next_report_name_the_edit(h: Harness) -> None:
+    good = h.batch
+
+    def naughty(rnd, key):
+        (h.repo / "alpha.py").write_text("A = 999\n", encoding="utf-8")
+        return good(rnd, key)
+
+    h.batch = naughty
+    halted = h.run(**ONE_ROUND)
+    assert "Discard or commit" in halted["halt_reason"] and "alpha.py" in halted["halt_reason"]
+    assert halted["dirty_at_start"] == []
+    assert "não commitados no início" not in Path(halted["report_path"]).read_text(encoding="utf-8")
+    h.batch = good
+    again = h.run(**ONE_ROUND)
+    assert again["dirty_at_start"] == ["alpha.py"]
+    line = next(l for l in Path(again["report_path"]).read_text(encoding="utf-8").splitlines()
+                if "não commitados no início" in l)
+    assert "`alpha.py`" in line
 
 
 def test_report_lists_the_findings_of_an_approved_story(h: Harness) -> None:
