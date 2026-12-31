@@ -17,6 +17,7 @@ from typing import Any
 
 import yaml
 
+from the_edge_agent.bmad_epic_waves_batch_review import REDACTED
 from the_edge_agent.bmad_epic_waves_integrate import mark_stories_done
 
 
@@ -164,6 +165,32 @@ def next_run_arg(epic_keys: Collection[str]) -> str:
     """
     nums = {key.removeprefix("epic-") for key in epic_keys}
     return ",".join(sorted((n for n in nums if n.isdigit()), key=int))
+
+
+def halted_review_steps(review: Mapping[str, Any], report_path: str, next_arg: str) -> str:
+    """Return what the user must do after a final review that halted.
+
+    A halt promotes nothing, so the stories are still in ``review``. Writing ``done``
+    by hand would skip the review that did not finish.
+    """
+    report = report_path or "(relatório do batch review)"
+    command = str(review.get("rerun_command") or "")
+    lines = [f"  Resolva o que o relatório mostra ({report}) e repita o review."]
+    if command:
+        lines += ["  Comando para repetir o review:", command]
+        if REDACTED in command:
+            lines.append(f"  Preencha o valor trocado por {REDACTED} antes de executar.")
+    else:
+        lines.append(
+            '  O comando está na seção "Repetir o Review" do relatório. Se ela não existir, monte o comando '
+            "com as opções de: python -m the_edge_agent.bmad_epic_waves_batch_review --help"
+        )
+    lines.append(
+        "  Não grave 'done' à mão: isso pula essa verificação e pode fechar o épico com o problema aberto."
+    )
+    rerun = f'use arg: "{next_arg}" ("all" pula épicos sem story candidata)' if next_arg else "execute o workflow de novo"
+    lines.append(f"  Só depois de um review que termina sem interrupção, {rerun} para fechar o que estiver completo.")
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------

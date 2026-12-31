@@ -25,9 +25,12 @@ from the_edge_agent.bmad_epic_waves_closure import (
     retro_document_path,
 )
 
+from test_bmad_epic_waves_integration_pass import Harness, make_report
+
 ROOT = Path(__file__).parents[2]
 WORKFLOW = ROOT / "examples/workflows/bmad-epic-waves.yaml"
 SNAPSHOT = Path(__file__).parent / "fixtures/bmad_epic_waves_single_epic_retro_prompt.json"
+SUMMARIES = Path(__file__).parent / "fixtures/bmad_epic_waves_summary_without_halt.json"
 SPRINT = "impl/sprint-status.yaml"
 RETRO = "impl/epics-1-11-retro.md"
 
@@ -485,8 +488,7 @@ def test_story_added_after_the_closure_blocks_the_flip(repo, capsys):
     assert (repo / SPRINT).read_text(encoding="utf-8") == text
     assert git(repo, "rev-parse", "HEAD") == head
     printed = capsys.readouterr().out
-    assert "1-3-late: ausente -> backlog" in printed
-    assert '"1,11"' in printed
+    assert printed.index("1-3-late: ausente -> backlog") < printed.index("confira ou reverta") < printed.index('"1,11"')
     run_node("summary", {**state, **out})
     assert "1-3-late: ausente -> backlog" in capsys.readouterr().out
 
@@ -580,6 +582,84 @@ def test_summary_prints_closed_and_open_epics(capsys):
     assert "Épicos completos sem fechamento: epic-2\n" in out
     assert "epic-11: 11-2-d" in out
     assert "epic-12" in out
+
+
+COMMAND = "/usr/bin/python3 -m the_edge_agent.bmad_epic_waves_batch_review --stories 1-1-a,1-2-b"
+
+
+def halted_summary(capsys, multi: bool, **review) -> str:
+    state = {
+        "marked_review": ["1-2-b"], "batch_review_report_path": "/out/report.md",
+        "batch_review_result": {"ran": True, "halt_reason": "pass failed", "rerun_command": COMMAND, **review},
+    }
+    if multi:
+        state |= {
+            "multi_epic": True, "closed_epics": [], "open_epics": {"epic-1": ["1-2-b"], "epic-11": []},
+            "closure_note": "review final interrompido: pass failed",
+        }
+    run_node("summary", state)
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("multi", [True, False])
+def test_summary_after_a_halt_repeats_the_review_and_does_not_ask_for_done(capsys, multi):
+    out = halted_summary(capsys, multi)
+    assert "pass failed" in out
+    assert "/out/report.md" in out
+    assert f"\n{COMMAND}\n" in out
+    assert "flippe para 'done'" not in out
+    assert "Não grave 'done' à mão" in out
+    if multi:
+        assert out.count('"1,11"') == 1
+        assert out.index(COMMAND) < out.index("termina sem interrupção") < out.index('"1,11"')
+    else:
+        assert "use arg" not in out
+
+
+@pytest.mark.parametrize("multi", [True, False])
+def test_summary_after_a_halt_without_a_command_points_to_the_report(capsys, multi):
+    out = halted_summary(capsys, multi, rerun_command="")
+    assert '"Repetir o Review"' in out and "/out/report.md" in out
+    assert "flippe para 'done'" not in out
+
+
+def test_summary_after_a_halt_without_pending_stories_still_gives_the_steps(capsys):
+    run_node("summary", {"batch_review_result": {"ran": True, "halt_reason": "x", "rerun_command": COMMAND}})
+    assert COMMAND in capsys.readouterr().out
+
+
+def test_summary_after_a_halt_asks_to_fill_a_redacted_value(capsys):
+    assert "[REDACTED]" not in halted_summary(capsys, True)
+    out = halted_summary(capsys, True, rerun_command=COMMAND + " --test-command 'T=[REDACTED] x'")
+    assert "Preencha o valor" in out
+
+
+def test_summary_without_a_halt_is_unchanged(capsys):
+    for case in json.loads(SUMMARIES.read_text(encoding="utf-8")):
+        run_node("summary", case["state"])
+        assert capsys.readouterr().out == case["output"]
+
+
+@pytest.mark.parametrize("where", ["integration", "batch", "fix after a red suite"])
+def test_every_halt_leaves_a_rerun_command(tmp_path, where):
+    h = Harness(tmp_path)
+    options = {}
+
+    def dirty(rnd, key):
+        (h.repo / "alpha.py").write_text("A = 999\n", encoding="utf-8")
+        return make_report([(key, "APPROVED", 0, 0, 0, "ok")])
+
+    if where == "integration":
+        h.integration = lambda rnd, spec: (1, "", "429")
+    elif where == "batch":
+        h.batch = dirty
+    else:
+        options = {"defer_tests": True, "test_command": "false"}
+        h.fix = lambda *args: (1, "", "agent died")
+    summary = h.run(**options)
+    assert summary["halt_reason"]
+    assert summary["promoted_done"] == []
+    assert "the_edge_agent.bmad_epic_waves_batch_review" in summary["rerun_command"]
 
 
 def test_edges_route_the_retrospective_through_close_epics():

@@ -2773,16 +2773,18 @@ nodes:
       closed = list(state.get("closed_epics") or [])
       ss_rel = state.get("sprint_status_path", "_bmad-output/implementation-artifacts/sprint-status.yaml")
 
-      def _refuse(reason):
+      def _refuse(reason, first=""):
           arg = next_run_arg([*closed, *(state.get("open_epics") or {})])
-          hint = f'. Na próxima execução, use arg: "{arg}" ("all" pula épicos sem story candidata)' if arg else ""
+          hint = f'. {first}Na próxima execução, use arg: "{arg}" ("all" pula épicos sem story candidata)' if arg else ""
           print(f"close_epics: nenhum épico fechado: {reason}{hint}")
           return {"epics_flipped": [], "closure_note": reason + hint}
 
       # O agente rodou por muito tempo: confere os status de novo antes de qualquer decisão.
       closable, problems = recheck_epic_closure(repo, ss_rel, state.get("epic_nums") or [], closed, state.get("closure_inputs"))
       if problems:
-          return _refuse("status alterado ou ilegível desde o cálculo: " + "; ".join(problems))
+          return _refuse(
+              "status alterado ou ilegível desde o cálculo: " + "; ".join(problems),
+              first=f"Antes, confira ou reverta em {ss_rel} o que está listado. ")
       document, reason = resolve_retro_document(
           repo, text, sprint_status_rel=ss_rel, artifacts_dir=state.get("implementation_artifacts_dir") or "")
       if not document:
@@ -2802,7 +2804,7 @@ nodes:
   - name: summary
     description: Relatório final do épico
     run: |
-      from the_edge_agent.bmad_epic_waves_closure import next_run_arg
+      from the_edge_agent.bmad_epic_waves_closure import halted_review_steps, next_run_arg
       from the_edge_agent.bmad_epic_waves_git import release_main_repo_lock
       # Solta o lock ANTES de imprimir: uma invocação irmã esperando não deve ficar presa
       # atrás da formatação de um relatório.
@@ -2828,7 +2830,7 @@ nodes:
       ╚════════════════════════════════════════════════════════════╝
       """)
       print(f"Stories não integradas: {incomplete}")
-      next_run = ""
+      arg = next_run = ""
       if state.get("multi_epic"):
           flipped = state.get("epics_flipped") or []
           not_flipped = [k for k in state.get("closed_epics") or [] if k not in flipped]
@@ -2857,7 +2859,11 @@ nodes:
           if state.get("batch_review_report_path"):
               print(f"  Relatório consolidado: {state['batch_review_report_path']}")
       pending_review = state.get("marked_review", []) or []
-      if pending_review:
+      if br.get("ran") and br.get("halt_reason"):
+          if pending_review:
+              print(f"Pendentes após batch review (status 'review'): {', '.join(pending_review)}")
+          print(halted_review_steps(br, state.get("batch_review_report_path") or "", arg))
+      elif pending_review:
           if br.get("ran"):
               print(f"Pendentes após batch review (status 'review'): {', '.join(pending_review)}")
               print(f"  Veja os achados em {state.get('batch_review_report_path') or '(relatório do batch review)'}. "
