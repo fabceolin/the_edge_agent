@@ -114,7 +114,9 @@ description: |
       ⚠️ passar deps pula TAMBÉM a detecção de bloqueio cross-épico e a classificação
       de complexidade — as duas pegam carona na leitura que o agente de grafo já faz.
     reprocess_done (bool, default false)
-    stop_on_wave_failure (bool, default true)
+    stop_on_wave_failure (bool, default false): false bloqueia só os descendentes da story
+      que falhou (--dot-dependency-safe-continue); true não inicia nenhuma story nova
+      depois da primeira falha
     skills_dir (str, opcional): default auto-detectado ({repo_path}/.claude/skills,
       .agent/skills ou .agents/skills)
     auto_model (bool, default true): o agente de grafo classifica complexidade e riscos.
@@ -143,7 +145,9 @@ description: |
       agora restrito aos conflitos que passam na elegibilidade mecânica acima.
     integrate_in_flight (bool, default true): fila de merge — cada story integra no fim
       do próprio nó do DOT, em vez de todas em lote depois da onda; a serialização é o
-      mesmo lock cross-run (agora flock), então a fila também vale entre invocações
+      mesmo lock cross-run (agora flock), então a fila também vale entre invocações.
+      Ligado, cada story começa assim que as dependências terminam (--dot-schedule ready);
+      desligado, o nó acaba antes do merge e a execução volta às ondas (--dot-schedule waves)
     reuse_preserved_worktrees (bool, default true): retoma a worktree/branch
       `story/<key>` preservada por uma execução interrompida; não descarta commits
       pendentes e recusa a retomada se a árvore estiver suja ou em outro caminho
@@ -1716,11 +1720,15 @@ nodes:
 
   # ============================================================================
   # RUN WAVES — DOT nativo (tea run --from-dot). execution.run NÃO existe no tea
-  # 0.9.108; o DOT é a primitiva nativa de ondas com dependências (topological sort
-  # + paralelo via tmux + retomada por wave/step/label).
+  # 0.9.108; o DOT é a primitiva nativa de dependências (topological sort + paralelo
+  # via tmux + retomada por wave/step/label).
+  # Com a fila de merge ligada usa --dot-schedule ready: a story começa quando as
+  # dependências terminam e há vaga. Com integrate_in_flight=false o nó termina antes
+  # do merge, e ready liberaria o dependente cedo demais: nesse caso usa waves.
+  # Uma falha bloqueia só os descendentes, salvo stop_on_wave_failure=true.
   # ============================================================================
   - name: run_waves
-    description: Executa as stories em ondas via DOT nativo (tea run --from-dot)
+    description: Executa as stories por dependência via DOT nativo (tea run --from-dot)
     run: |
       import os, shutil, subprocess, sys, re
       dot_path = state.get("dot_path")
@@ -1746,7 +1754,14 @@ nodes:
              "--dot-exec", tea_bin,
              "--dot-max-parallel", str(max_parallel),
              "--dot-session", session_name]
-      if state.get("stop_on_wave_failure", True) is False:
+      # build_waves devolve integrate_in_flight já normalizado; ausente ou None = ligado.
+      if state.get("integrate_in_flight") is False:
+          print("run_waves: integrate_in_flight=false, o nó termina antes do merge; "
+                "usando --dot-schedule waves")
+          cmd += ["--dot-schedule", "waves"]
+      else:
+          cmd += ["--dot-schedule", "ready"]
+      if not state.get("stop_on_wave_failure"):
           # Capability flag: an older CLI rejects this option instead of silently
           # falling back to legacy unsafe no-stop continuation.
           cmd += ["--dot-dependency-safe-continue"]

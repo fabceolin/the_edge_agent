@@ -53,13 +53,9 @@ def run_node(workflow: str, name: str, state: dict):
     return namespace["node"](state)
 
 
-@pytest.mark.parametrize(
-    ("policy", "expects_continue_flag"),
-    [(None, False), (True, False), (False, True)],
-)
-def test_run_waves_forwards_only_the_opt_in_continue_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: bool | None, expects_continue_flag: bool
-) -> None:
+def capture_run_waves_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_state: dict
+) -> tuple[list[str], dict]:
     dot_path = tmp_path / "waves.dot"
     dot_path.write_text("digraph waves { story [shape=box command=\"true\"]; }\n")
     calls: list[list[str]] = []
@@ -75,15 +71,45 @@ def test_run_waves_forwards_only_the_opt_in_continue_policy(
         "dot_path": str(dot_path),
         "tea_bin": "tea",
         "repo_path": str(tmp_path),
+        **extra_state,
     }
-    if policy is not None:
-        state["stop_on_wave_failure"] = policy
-
     result = run_node("bmad-epic-waves", "run_waves", state)
+    return calls[0], result["run_waves_results"]
 
-    assert result["run_waves_results"]["all_ok"] is True
-    assert ("--dot-dependency-safe-continue" in calls[0]) is expects_continue_flag
-    assert "--no-dot-stop-on-failure" not in calls[0]
+
+@pytest.mark.parametrize(
+    ("policy", "expects_continue_flag"),
+    [(None, True), (False, True), (True, False)],
+)
+def test_run_waves_failure_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: bool | None, expects_continue_flag: bool
+) -> None:
+    extra = {} if policy is None else {"stop_on_wave_failure": policy}
+
+    command, result = capture_run_waves_command(tmp_path, monkeypatch, extra)
+
+    assert result["all_ok"] is True
+    assert ("--dot-dependency-safe-continue" in command) is expects_continue_flag
+    assert "--no-dot-stop-on-failure" not in command
+
+
+@pytest.mark.parametrize(
+    ("in_flight", "schedule"),
+    [(None, "ready"), (True, "ready"), (False, "waves")],
+)
+def test_run_waves_schedule_follows_merge_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    in_flight: bool | None,
+    schedule: str,
+) -> None:
+    extra = {} if in_flight is None else {"integrate_in_flight": in_flight}
+
+    command, _ = capture_run_waves_command(tmp_path, monkeypatch, extra)
+
+    assert command[command.index("--dot-schedule") + 1] == schedule
+    assert ("integrate_in_flight=false" in capsys.readouterr().out) is (in_flight is False)
 
 
 @pytest.mark.parametrize(
