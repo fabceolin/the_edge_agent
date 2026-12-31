@@ -1,25 +1,34 @@
 name: bmad-epic-waves
 description: |
-  BMad — fluxo de épico PARALELO por ondas: analisa dependências entre as stories do épico,
-  deriva as ondas (paralelizando o máximo que o grafo permite), roda cada story num git worktree
-  isolado, com integração (merge) e marcação de status serializada ao fim de cada onda. Quando
-  o épico fecha 100%, escreve a retrospective e flippa o pseudo-key epic-N para done.
+  BMad: executa em paralelo as stories de um ou mais épicos, na ordem das dependências.
+  Cada story roda num git worktree isolado. Ela começa quando as dependências dela terminam
+  e há vaga. O merge no branch atual do repo passa por uma fila, uma story por vez.
+  No fim, um review em lote avalia as stories. Os épicos completos recebem uma retrospectiva
+  e passam para done: com um épico, o agente da retrospectiva grava o status; com vários, um
+  só documento cobre a execução inteira e o código grava o status de cada épico completo.
 
-  Port direto do bmad-epic-waves.js (Claude Code Workflow tool) para tea YAML.
+  REQUISITO: uma versão do `tea` mais nova que a 0.10.1. Uma versão mais antiga rejeita a
+  opção `--dot-schedule`. Para conferir: `tea run --help` deve listar essa opção.
 
-  Mapeamento de primitivas:
-  - computeWaves() (JS, determinístico) → nó `run:` Python (port ipsis litteris).
-  - parallel() fan-out por onda → execution.run mode: graph com use_worktrees:true
-    (graph mode faz topológico + worktree por task + merge).
-  - agent(prompt,{schema}) → llm.call codex + marcadores FINAL_STATUS/EDGE/...
-  - sprint-status done no merge (serial, mergePrompt) → nó run: Python (determinístico).
+  Guias: docs/guides/bmad-epic-waves-batch-review.md (operação, registros, fechamento) e
+  docs/guides/bmad-epic-waves-js-migration.md (argumentos do antigo workflow em JavaScript).
+
+  Quem faz o quê:
+  - Um agente lê as stories e devolve só as arestas do grafo. O código calcula as ondas.
+  - As ondas são o plano, não a ordem de início. `tea run --from-dot --dot-schedule ready`
+    inicia as stories em janelas do tmux.
+  - O código faz os merges e as marcações de status das stories integradas.
+
+  LIMITE CONHECIDO: uma nova execução trata uma story em `review` como candidata e a
+  desenvolve de novo. Para repetir só o review, use o comando da seção "Repetir o Review"
+  do relatório. Não grave `done` à mão para passar por um review interrompido ou incompleto:
+  a próxima execução pode fechar o épico com o achado aberto.
 
   REDES DE SEGURANÇA (portadas do JS depois de incidentes reais em uso):
-  - **Lock cross-run** em `<repo>/.claude/.bmad-epic-waves.lock`: duas invocações DESTE
-    workflow em épicos DIFERENTES no mesmo repo disputavam a mesma árvore de trabalho
-    (HEAD destacado, merge intercalado, stash de irmão). Aqui o lock é código Python
-    determinístico (`mkdir` atômico + token de dono + heartbeat + roubo só quando
-    comprovadamente parado), não instrução de prompt.
+  - **Lock cross-run** em `<git common dir>/bmad-epic-waves.lock`: duas invocações DESTE
+    workflow no mesmo repo disputavam a mesma árvore de trabalho (HEAD destacado, merge
+    intercalado, stash de irmão). O lock é um `flock` exclusivo: o kernel o solta quando o
+    processo termina, então não existe lock velho para apagar.
   - **Bloqueio cross-épico:** uma story cuja Task 0 exige story de OUTRO épico ainda não
     done não é despachada (`blocked_external_dependency`) em vez de gastar um agente que
     descobre o mesmo impedimento no meio da implementação. Requer `deps` NÃO fornecido.
@@ -33,9 +42,16 @@ description: |
   - **Retry único** de dev/review que morrem sem produzir report (dentro do story-cycle).
 
   Input (--input JSON):
-    arg (obrigatório): "epic-10", "10" ou 10
+    arg (obrigatório): um épico ("epic-10", "10" ou 10), uma lista ("8,29") ou "all"/"pending"
+      (toda story que não está done). "all" pula épicos sem story candidata: para fechar um
+      épico que já tem todas as stories done, use o número dele ou uma lista explícita.
     repo_path (obrigatório): path absoluto do repo alvo
-    only_wave (int, opcional): roda só a onda N (respeita teto de agentes)
+    only_wave (int, opcional): começa na onda N e roda também as ondas seguintes. As stories
+      puladas contam como dependências terminadas. Para um subconjunto, use `story_keys`.
+    story_keys (list, opcional): roda só estas stories. Exige a key completa.
+    dot_max_parallel (int, default 4): máximo de stories ativas ao mesmo tempo.
+    test_command (str, opcional): suíte completa do repo. Sem valor, o workflow procura em
+      Makefile, pyproject.toml, package.json e Cargo.toml. Sem suíte, nenhum épico fecha.
     max_review_cycles (int, default 3): ciclos de review AUTOMÁTICO por story (modo `per_story`).
       `0` desliga o review (dev -> finish); `1` roda um review e, se reprovar, um único
       fix final que não é re-revisado. Ver `review_handoff`.
@@ -49,8 +65,9 @@ description: |
       e, ao final de todas as ondas, executa um batch code review paralelo, read-only e
       cross-model (com fallback opcional de provider, loop opcional de fix+teste+re-review
       e promoção automática das `APPROVED` para `done` antes do `verify_epic`).
-    defer_tests (bool, default true em `batch_end`, false em `per_story`): quando true, cada story pula a suíte completa
-      (`test_command`) dentro do próprio worktree (roda apenas testes direcionados + lint)
+    defer_tests (bool, default true em `batch_end`, false em `per_story`): quando true,
+      cada story pula a suíte completa (`test_command`) dentro do próprio worktree
+      (roda apenas testes direcionados + lint)
       e a suíte completa roda uma vez após todas as ondas integrarem (no `batch_review`
       e/ou `verify_epic`).
     batch_review_max_stories (int, default 4): máximo de stories por lote no review final
@@ -66,7 +83,9 @@ description: |
     batch_review_integration_pass (bool, default true): quando a primeira rodada tem mais
       de um lote, roda em paralelo mais um revisor read-only sobre `run_base_head..HEAD`,
       só para defeitos ENTRE stories. Um achado reabre toda story citada. Se o passe
-      falhar em todos os providers, nenhuma story é promovida.
+      falhar em todos os providers, nenhuma story é promovida. O revisor responde em JSON
+      estrito: uma resposta fora do formato conta como falha do provider. O passe também roda
+      quando um registro anterior o deixou pendente ou quando o código mudou depois dele.
     batch_review_providers (list, opcional): lista de pools paralelos de review cross-model
       com balanceamento round-robin e fallback automático entre si. Aceita strings
       (`["claude", "codex"]`) ou dicts (`[{"harness":"claude","model":"claude-opus-5","workers":4}, ...]`).
@@ -119,11 +138,12 @@ description: |
       dev_harness: "agy", "claude", "codex", "claude-b", "<família>:<binário>"). Por
       padrão roda `claude-opus-5-5-high` via `agy`.
     review_harness_command (str, opcional): override explícito de executável/wrapper para review_harness.
-    run_retrospective (bool, default true)
-    flip_epic_status (bool, default true)
+    run_retrospective (bool, default true): uma retrospectiva por execução, se ao menos um
+      épico estiver completo. Com false, o workflow também não fecha épicos.
+    flip_epic_status (bool, default true): com false, escreve o documento e mantém o status.
     dry_run (bool, default false): só computa e loga o plano de ondas, não executa
     stop_after_prep (bool, default false): cria as stories faltantes e para
-    auto_create_stories (bool, default true)
+    auto_create_stories (bool): sem efeito hoje. O workflow sempre cria as stories faltantes.
     deps (dict, opcional): override do grafo {to: [from,...]}; pula inferência
       ⚠️ passar deps pula TAMBÉM a detecção de bloqueio cross-épico e a classificação
       de complexidade — as duas pegam carona na leitura que o agente de grafo já faz.
