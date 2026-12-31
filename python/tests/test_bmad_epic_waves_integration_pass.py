@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -439,6 +440,76 @@ def test_parser_accepts_the_format_that_the_prompt_states() -> None:
     assert _parse(report(ALL_OK, sentence)).table_found is True
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "`arr[low]`",
+        "arr[low]",
+        "COLORS[high]",
+        "config[medium]",
+        "f(x)[low]",
+        "m[0][high]",
+        "`x = [low]`",
+    ],
+)
+def test_code_with_a_severity_word_does_not_invalidate(code: str) -> None:
+    text = finding("111-2", "111-2, 111-3", title=f"Troca em {code}")
+    parsed = _parse(report(ALL_OK, text + f"- **Impacto:** {code} fica errado.\n"))
+    assert parsed.table_found is True
+    assert _reopened(parsed) == {A, B}
+
+
+def _with_summary(cell: str, findings: str) -> str:
+    rows = [(SHORT[A], "CHANGES_REQUESTED", 0, 1, 0, cell)]
+    return make_report(rows + [(SHORT[k], "APPROVED", 0, 0, 0, "ok") for k in (B, C)], findings)
+
+
+@pytest.mark.parametrize(
+    "cell", ["Contrato quebrado, ver achado [HIGH] abaixo", "[HIGH] contrato quebrado"]
+)
+def test_severity_in_a_table_cell_does_not_invalidate(cell: str) -> None:
+    parsed = _parse(_with_summary(cell, finding("111-2", "111-2", "HIGH")))
+    assert parsed.table_found is True
+    assert _reopened(parsed) == {A}
+
+
+def test_severity_in_prose_outside_the_section_does_not_invalidate() -> None:
+    clean = _parse("Sem defeitos [CRITICAL] ou [HIGH].\n\n" + report(ALL_OK, ""))
+    assert clean.table_found is True and _reopened(clean) == set()
+    found = _parse(
+        "Encontrei 1 achado [HIGH].\n\n" + report(ALL_OK, finding("111-2", "111-2", "HIGH"))
+    )
+    assert found.table_found is True and _reopened(found) == {A}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "[HIGH] [111-2] Contrato",
+        "- **[HIGH] [111-2] Contrato**",
+        "1. **[HIGH]** [111-2] Contrato",
+        "\U0001f534 [CRÍTICO] Contrato",
+        "__[HIGH] Contrato__",
+        "[111-2] [HIGH] Contrato",
+        "- `111-2`, 111-3: [ALTO] Contrato",
+        "### [HIGH] [111-2] Contrato",
+    ],
+)
+def test_finding_shaped_line_before_the_table_invalidates(line: str) -> None:
+    assert _parse(f"{line}\n\n" + report(ALL_OK, "")).table_found is False
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["- " * 5000, "111-2, " * 2000, "1-" * 5000, "_" * 9000, "`" * 5000],
+    ids=["bullets", "ids", "dashes", "underscores", "ticks"],
+)
+def test_parser_time_does_not_explode_on_long_lines(line: str) -> None:
+    started = time.monotonic()
+    _parse(line + "\n" + report(ALL_OK, finding("111-2", "111-2") + line + "\n"))
+    assert time.monotonic() - started < 5.0
+
+
 INVOLVED = "- **Stories envolvidas:** 111-2, 111-3\n"
 BODY = "- **Impacto:** quebra.\n"
 
@@ -483,6 +554,7 @@ def test_finding_heading_reopens_its_stories_or_invalidates(heading: str, line: 
         "### [CRÍTICO] [111-4] Y\n" + BODY,
         "**[HIGH] [111-4] Y**\n",
         "- **[Médio] [111-4] Y**\n",
+        "__[HIGH] Y__\n",
         "- **Stories envolvidas:** 111-4\n",
         "1. Stories envolvidas: 111-4\n",
         "## Conclusão\ntexto\n",
@@ -583,9 +655,53 @@ def test_translated_severity_from_every_provider_promotes_nothing(h: Harness) ->
         "",
     )
     summary = h.run(fallback_providers=[ProviderSpec("codex", "gpt-5.6-sol")])
-    assert [p[1] for p in h.passes] == ["claude", "codex"]
+    assert [p[1] for p in h.passes] == ["claude", "codex", "codex"]
     assert summary["promoted_done"] == []
     assert summary["halt_reason"].startswith("integration pass")
+
+
+def test_one_corrective_attempt_states_the_reason(h: Harness) -> None:
+    bad = report(ALL_OK, finding("111-2", "111-2, 111-3", "CRÍTICO"))
+    h.integration = lambda rnd, spec: (0, bad if len(h.passes) == 1 else approve(*h.keys), "")
+    summary = h.run()
+    assert len(h.passes) == 2
+    first, second = (p[2] for p in h.passes)
+    assert second.startswith(first)
+    extra = second[len(first) :]
+    assert "[CRÍTICO]" in extra
+    assert "Stories envolvidas" in extra
+    assert summary["halt_reason"] == ""
+    assert summary["promoted_done"] == [A, B, C]
+
+
+def test_corrective_attempt_happens_only_once(h: Harness) -> None:
+    h.integration = lambda rnd, spec: (0, "sem tabela", "")
+    summary = h.run()
+    assert len(h.passes) == 2
+    assert "verdict table" in h.passes[1][2][len(h.passes[0][2]) :]
+    assert summary["promoted_done"] == []
+    assert summary["halt_reason"].startswith("integration pass")
+
+
+def test_corrective_attempt_uses_the_last_provider_that_answered(h: Harness) -> None:
+    bad = report(ALL_OK, "Um achado.")
+    h.integration = lambda rnd, spec: (0, bad, "") if spec.harness == "claude" else (1, bad, "429")
+    h.run(fallback_providers=[ProviderSpec("codex", "gpt-5.6-sol")])
+    assert [p[1] for p in h.passes] == ["claude", "codex", "claude"]
+
+
+@pytest.mark.parametrize("result", [(1, "texto", "429"), (0, "", "")])
+def test_no_corrective_attempt_without_a_rejected_report(h: Harness, result) -> None:
+    h.integration = lambda rnd, spec: result
+    summary = h.run()
+    assert len(h.passes) == 1
+    assert summary["promoted_done"] == []
+
+
+def test_normal_batches_get_no_corrective_attempt(h: Harness) -> None:
+    h.batch = lambda rnd, key: "sem tabela" if key == A else approve(key)
+    h.run(max_rounds=1)
+    assert [k for _, k, _ in h.batches].count(A) == 1
 
 
 def test_pending_story_missing_from_the_given_list_is_still_reviewed(h: Harness) -> None:
