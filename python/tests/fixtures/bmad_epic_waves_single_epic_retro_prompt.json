@@ -1,0 +1,103 @@
+[
+  {
+    "state": {
+      "repo_path": "/repo",
+      "multi_epic": false,
+      "epic_key": "epic-1",
+      "epic_label": "Epic 1: Base",
+      "sprint_status_path": "impl/sprint-status.yaml",
+      "implementation_artifacts_dir": "impl",
+      "target_branch": "main",
+      "communication_language": "Português",
+      "document_output_language": "Português",
+      "user_name": "Ana",
+      "skills_dir": "/repo/.claude/skills",
+      "waves": [
+        [
+          "1-1-a"
+        ],
+        [
+          "1-2-b"
+        ]
+      ],
+      "done_count": 2,
+      "total_count": 2,
+      "suite_green": true,
+      "suite_covers_the_epic": true,
+      "suite_that_covers": "",
+      "marked_done": [
+        "1-1-a",
+        "1-2-b"
+      ],
+      "blocked_stories": [],
+      "escalations": [],
+      "migration_fix": {},
+      "batch_review_result": {},
+      "batch_review_report_path": "",
+      "flip_epic_status": true
+    },
+    "prompt": "Você é um sub-agente sem contexto prévio, no repo real em /repo. Todas as stories do epic-1 (\"Epic 1: Base\") estão \"done\" em `impl/sprint-status.yaml` e já foram mergeadas em `main`. Comunique-se em Português; doc em Português. Usuário: Ana.\n\n**STEP 0 — NÃO DUPLIQUE.** Antes de tudo, procure retro existente (`*epic-1*retro*` em `impl/`) e confira se `development_status[\"epic-1\"]` já é \"done\".\n- Se AMBOS já existem: **não escreva nem commita nada.** Retorne ok=true, epicFlipped=false, e explique que já estava fechado.\n- Se só um existe: faça **só a parte faltante**.\n\nSiga o espírito de `/repo/.claude/skills/bmad-retrospective/SKILL.md`, modo não-interativo (sem \"party mode\", sem perguntas).\n\n**ANTES DE ESCREVER, REÚNA EVIDÊNCIA:**\n- Leia as retros anteriores do repo (`*retro*` em implementation-artifacts) e **siga o formato da mais recente**. Não invente estrutura.\n- Leia os Dev Agent Records e follow-up/debt de cada story do épico.\n- `git log --oneline` sobre o range do épico e `git diff --stat` p/ métricas.\n- Se houver doc de test-design/risk do épico, compare previstos vs. materializados.\n\n⚠️ **HIGIENE DE CREDENCIAL.** Credencial real nunca vai para arquivo nem para a sua saída — só inline, no único comando que a consome. Se não der, PARE e reporte o bloqueio.\n\n**Fatos desta run que a retro deve incorporar:**\n- Ondas executadas: [['1-1-a'], ['1-2-b']]\n- Verify: 2/2 done · suíte VERDE · **a suíte cobre o épico: sim**\n- Stories marcadas done: ['1-1-a', '1-2-b']\n\n\n**O documento precisa ter** (adapte às seções da retro anterior):\n1. Métricas de entrega — stories, commits/SHAs, ciclos de review por story, movimento da suíte, conflitos de merge. Números.\n2. O que funcionou — ancorado em verificável.\n3. A lição principal — classe de problema, não incidente.\n4. Dívidas e perguntas em aberto, NOMEADAS.\n5. Preparação p/ o próximo épico — recomendações concretas. Sem estimativas de tempo.\n\n**Não adoce.** Se entregou menos que prometido, se um AC foi contornado, se a cobertura é cega — escreva.\n\n**Ao terminar, faça DOIS commits separados** (`git add <arquivo>` por nome, **nunca** `git add -A`/`.`):\n1. O documento de retro, em `impl/` com o mesmo padrão de nome das anteriores. Mensagem: `docs(epic-1): retrospective`.\n2. **FLIP de status** em `impl/sprint-status.yaml`:\n   - `development_status[\"epic-1\"] = \"done\"` (hoje está in-progress/backlog).\n   - `development_status[\"epic-1-retrospective\"] = \"done\"`, com comentário na mesma linha citando o arquivo de retro e a lição principal em meia linha. Se essa key não existe, não invente — reporte nas notas.\n   - `last_updated` = hoje, com novo headline descrevendo o fechamento + dívidas em aberto. **PRESERVE o headline anterior** movendo-o para uma linha `# Previous: <date> — <text>` logo abaixo (padrão deste arquivo).\n   - Antes de commitar, valide que o YAML ainda parseia e que a contagem de keys de `development_status` é a mesma.\n   - Commit só esse arquivo (`git add <path>`, nunca -A): mensagem `chore(sprint): epic-1 -> done + retrospective`.\n\n\nImprima `RETRO_DONE: <path>` e `EPIC_FLIPPED: true|false` ao final.\n"
+  },
+  {
+    "state": {
+      "repo_path": "/repo",
+      "multi_epic": false,
+      "epic_key": "epic-1",
+      "epic_label": "Epic 1: Base",
+      "sprint_status_path": "impl/sprint-status.yaml",
+      "implementation_artifacts_dir": "impl",
+      "target_branch": "main",
+      "communication_language": "Português",
+      "document_output_language": "Português",
+      "user_name": "Ana",
+      "skills_dir": "/repo/.claude/skills",
+      "waves": [
+        [
+          "1-1-a"
+        ],
+        [
+          "1-2-b"
+        ]
+      ],
+      "done_count": 2,
+      "total_count": 2,
+      "suite_green": true,
+      "suite_covers_the_epic": false,
+      "suite_that_covers": "tests/x.py",
+      "marked_done": [
+        "1-1-a",
+        "1-2-b"
+      ],
+      "blocked_stories": [
+        "1-3-c"
+      ],
+      "escalations": [
+        {
+          "key": "1-1-a",
+          "from_tier": "small",
+          "to_tier": "standard"
+        }
+      ],
+      "migration_fix": {
+        "multiple_heads": true,
+        "resolved": true
+      },
+      "batch_review_result": {
+        "ran": true,
+        "approved": [
+          "1-1-a"
+        ],
+        "total_stories": 2,
+        "rounds": [
+          1
+        ],
+        "fix_commits": [
+          "abc"
+        ]
+      },
+      "batch_review_report_path": "/tmp/r.md",
+      "flip_epic_status": false
+    },
+    "prompt": "Você é um sub-agente sem contexto prévio, no repo real em /repo. Todas as stories do epic-1 (\"Epic 1: Base\") estão \"done\" em `impl/sprint-status.yaml` e já foram mergeadas em `main`. Comunique-se em Português; doc em Português. Usuário: Ana.\n\n**STEP 0 — NÃO DUPLIQUE.** Antes de tudo, procure retro existente (`*epic-1*retro*` em `impl/`) e confira se `development_status[\"epic-1\"]` já é \"done\".\n- Se AMBOS já existem: **não escreva nem commita nada.** Retorne ok=true, epicFlipped=false, e explique que já estava fechado.\n- Se só um existe: faça **só a parte faltante**.\n\nSiga o espírito de `/repo/.claude/skills/bmad-retrospective/SKILL.md`, modo não-interativo (sem \"party mode\", sem perguntas).\n\n**ANTES DE ESCREVER, REÚNA EVIDÊNCIA:**\n- Leia as retros anteriores do repo (`*retro*` em implementation-artifacts) e **siga o formato da mais recente**. Não invente estrutura.\n- Leia os Dev Agent Records e follow-up/debt de cada story do épico.\n- `git log --oneline` sobre o range do épico e `git diff --stat` p/ métricas.\n- Se houver doc de test-design/risk do épico, compare previstos vs. materializados.\n\n⚠️ **HIGIENE DE CREDENCIAL.** Credencial real nunca vai para arquivo nem para a sua saída — só inline, no único comando que a consome. Se não der, PARE e reporte o bloqueio.\n\n**Fatos desta run que a retro deve incorporar:**\n- Ondas executadas: [['1-1-a'], ['1-2-b']]\n- Verify: 2/2 done · suíte VERDE · **a suíte cobre o épico: NÃO** · tests/x.py\n- Stories marcadas done: ['1-1-a', '1-2-b']\n- Stories NÃO despachadas por dependência cross-épico: ['1-3-c']\n- Stories repromovidas de tier após falha: [{'key': '1-1-a', 'from_tier': 'small', 'to_tier': 'standard'}]\n- DAG de migrations: múltiplas folhas detectadas e resolvidas automaticamente.\n- Batch code review final (`review_mode=batch_end`): 1/2 APPROVED em 1 rodada(s), commits de fix=['abc'], relatório=/tmp/r.md.\n- ⚠️ A suíte declarada NÃO exercita o código deste épico. Isso é material de retro por si só: nomeie a dívida de cobertura explicitamente, não deixe implícita num rodapé.\n\n\n**O documento precisa ter** (adapte às seções da retro anterior):\n1. Métricas de entrega — stories, commits/SHAs, ciclos de review por story, movimento da suíte, conflitos de merge. Números.\n2. O que funcionou — ancorado em verificável.\n3. A lição principal — classe de problema, não incidente.\n4. Dívidas e perguntas em aberto, NOMEADAS.\n5. Preparação p/ o próximo épico — recomendações concretas. Sem estimativas de tempo.\n\n**Não adoce.** Se entregou menos que prometido, se um AC foi contornado, se a cobertura é cega — escreva.\n\n**Ao terminar, faça DOIS commits separados** (`git add <arquivo>` por nome, **nunca** `git add -A`/`.`):\n1. O documento de retro, em `impl/` com o mesmo padrão de nome das anteriores. Mensagem: `docs(epic-1): retrospective`.\n2. **NÃO toque o status do épico** (flipEpicStatus=false). Reporte epicFlipped=false.\n\nImprima `RETRO_DONE: <path>` e `EPIC_FLIPPED: true|false` ao final.\n"
+  }
+]
