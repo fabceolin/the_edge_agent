@@ -43,6 +43,8 @@ description: |
     defer_tests (bool, default false): quando true, pula a suíte completa (`test_command`)
       no worktree de cada story (o dev roda apenas testes direcionados + linter) e deixa a
       suíte completa para o gate final do épico / batch_review,
+    dev_timeout (int, default 7200) e dev_idle_timeout (int, default 1800): limites, em
+      segundos, do agente de desenvolvimento,
     create_if_missing (bool), max_review_cycles (int), in_worktree (bool),
     review_handoff (str, "block"|"manual"; default derivado de max_review_cycles),
     base_sha (str, optional): frozen Git commit ID; worktrees require it unless a prepare receipt provides the base,
@@ -105,6 +107,10 @@ state_schema:
   review_fix_attempt: int
   final_fix_done: bool
   dev_retried: bool
+  dev_timeout: int
+  dev_idle_timeout: int
+  finish_retried: bool
+  finish_dirty: str
   review_retried: bool
   verification_incomplete: bool
   finish_output: str
@@ -274,6 +280,9 @@ settings:
         - "high"
         - "--autocompact"
         - "1M"
+        - "--output-format"
+        - "stream-json"
+        - "--verbose"
       verbose: true
       timeout: 7200
       idle_timeout: 1800
@@ -290,42 +299,45 @@ settings:
         - "high"
         - "--autocompact"
         - "1M"
+        - "--output-format"
+        - "stream-json"
+        - "--verbose"
       verbose: true
       timeout: 7200
       idle_timeout: 1800
     claude_trivial:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--effort", "low", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--effort", "low", "--autocompact", "1M", "--output-format", "stream-json", "--verbose"]
       verbose: true
       timeout: 7200
       idle_timeout: 1800
     claude_small:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--effort", "medium", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--effort", "medium", "--autocompact", "1M", "--output-format", "stream-json", "--verbose"]
       verbose: true
       timeout: 7200
       idle_timeout: 1800
     claude_standard:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "medium", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "medium", "--autocompact", "1M", "--output-format", "stream-json", "--verbose"]
       verbose: true
       timeout: 7200
       idle_timeout: 1800
     claude_transversal:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "high", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "high", "--autocompact", "1M", "--output-format", "stream-json", "--verbose"]
       verbose: true
       timeout: 7200
       idle_timeout: 1800
     claude_high_risk:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "high", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "high", "--autocompact", "1M", "--output-format", "stream-json", "--verbose"]
       verbose: true
       timeout: 7200
       idle_timeout: 1800
     claude_frontier:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "xhigh", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-opus-5", "--effort", "xhigh", "--autocompact", "1M", "--output-format", "stream-json", "--verbose"]
       verbose: true
       timeout: 7200
       idle_timeout: 1800
@@ -333,19 +345,19 @@ settings:
     # 5-hour subscription windows by default on brownfield risk-elevated epics.
     claude_fable:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-fable-5", "--effort", "xhigh", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-fable-5", "--effort", "xhigh", "--autocompact", "1M", "--output-format", "stream-json", "--verbose"]
       verbose: true
       timeout: 7200
       idle_timeout: 1800
     claude_max:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "{model}", "--effort", "max", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "{model}", "--effort", "max", "--autocompact", "1M", "--output-format", "stream-json", "--verbose"]
       verbose: true
       timeout: 7200
       idle_timeout: 1800
     claude_finish:
       command: claude
-      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--effort", "low", "--autocompact", "1M"]
+      args: ["-p", "{prompt}", "--dangerously-skip-permissions", "--no-session-persistence", "--model", "claude-sonnet-5", "--effort", "low", "--autocompact", "1M", "--output-format", "stream-json", "--verbose"]
       verbose: true
       timeout: 7200
       idle_timeout: 1800
@@ -606,8 +618,8 @@ nodes:
       shell_provider: "{{ state.dev_provider | default(state.dev_harness_family or ('claude' if (state.dev_harness or '').lower().startswith('claude') else ('codex' if (state.dev_harness or '').lower().startswith('codex') else 'agy')), true) }}"
       shell_command: "{{ state.dev_harness_command | default('', true) }}"
       model: "{{ state.dev_model or ('claude-opus-5' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('claude') else ('gpt-5.6-sol' if (state.dev_harness_family or state.dev_harness or '').lower().startswith('codex') else 'gemini-4-neon-xhigh')) }}"
-      timeout: 7200
-      idle_timeout: 1800
+      timeout: "{{ state.dev_timeout | default(7200, true) }}"
+      idle_timeout: "{{ state.dev_idle_timeout | default(1800, true) }}"
       messages:
         - role: user
           content: |
@@ -933,6 +945,11 @@ nodes:
             {% if state.verification_incomplete %}
             ⚠️ **O dev reportou VERIFICATION_INCOMPLETE=true** nesta story. Se o ciclo de review/fix NÃO terminou a verificação que faltava (suíte completa e lint medidos de verdade), NÃO marque a story como "done" no passo 6: deixe o Status como está e diga isso nas notas. Marcar done por cima de uma verificação que ninguém fez é exatamente o sinal honesto que este campo existe para preservar.
             {% endif %}
+            {% if state.finish_dirty %}
+            ⚠️ **O finish anterior deixou a árvore suja.** Uma árvore suja bloqueia o merge desta story e todas as que dependem dela. Arquivos sem commit:
+            {{ state.finish_dirty }}
+            Commite por nome os que pertencem a esta story. Se algum NÃO pertencer, não o commite nem o apague: devolva committed=false e diga qual é.
+            {% endif %}
             Seu papel é FINALIZAR (commit + status), não revisar de novo. Mas não aceite o veredito no escuro — verifique antes de commitar:
             1. **Reconfira a árvore.** {% if state.defer_tests or not state.test_command %}A suíte completa do repositório está adiada para o fim do épico (`defer_tests=true`): confirme apenas os testes direcionados dos arquivos desta story (não rode a suíte completa). {% else %}Rode `{{ state.test_command }}` e confirme verde. {% endif %}Rode `git status --porcelain` e confira a File List da story contra os arquivos modificados. Se os testes falharem, ou aparecerem arquivos que NÃO pertencem a esta story (trabalho de outra sessão no mesmo repo), PARE: devolva committed=false e descreva o que encontrou, sem commitar.
             {% if state.review_handoff == 'manual' and state.review_status != 'APPROVED' %}2. **Handoff manual de review.** Esta story roda com `review_handoff=manual` e o veredito acima NÃO é APPROVED — isso é ESPERADO, não é falha: {% if state.review_status == 'SKIPPED' %}nenhum review automático rodou{% else %}os ciclos automáticos acabaram antes de fechar tudo{% endif %} e quem fecha o review é o humano, depois. Commite mesmo assim (a checagem 1 continua valendo: suíte verde e File List coerente), e registre no Dev Agent Record, sob um cabeçalho `## Pendente de review humano`, o que ficou em aberto (action items não resolvidos, verificações não feitas). NÃO invente aprovação.{% else %}2. **Confira a coerência do veredito.** Se o verdict acima não for APPROVED, PARE e devolva committed=false — finalizar uma story reprovada não é sua decisão.{% endif %}
@@ -941,8 +958,31 @@ nodes:
             {% if not state.in_worktree %}5. Atualize `{{ state.sprint_status_path }}`: `development_status["{{ state.story_key }}"] = "{% if state.review_handoff == 'manual' and state.review_status != 'APPROVED' %}review{% else %}done{% endif %}"` e `last_updated` para hoje, preservando comentários/definições. Commit só esse arquivo (`git add <path>`){% else %}5. **NÃO edite `{{ state.sprint_status_path }}`** — a marcação de status é externa e serializada (fora deste worktree). Só commit os arquivos da story no branch do worktree.{% endif %}
             6. Atualize a story file: Status -> "{% if state.review_handoff == 'manual' and state.review_status != 'APPROVED' %}review{% else %}done{% endif %}".
 
+            {% if state.in_worktree %}7. **Confira a árvore por último**, depois de editar a story file: `git status --porcelain` tem de sair VAZIO. Se sobrar arquivo desta story, commite-o por nome e confira de novo. Arquivo sem commit bloqueia o merge.{% endif %}
+
             Retorne committed=true/false, o SHA (`git rev-parse HEAD`), se sprint-status foi atualizado (false se in_worktree), e notas. Antes de encerrar, encerre qualquer background task ainda ativa (`manage_task(action="list")` / `kill`). Imprima `FINISH_DONE` ao final.
     output: finish_output
+
+  - name: check_finish
+    description: Devolve ao finish, uma única vez, a story que terminou com arquivos sem commit
+    run: |
+      import subprocess
+      from the_edge_agent.bmad_story_commit_evidence import collect_commit_evidence
+      evidence = collect_commit_evidence(state)
+      # Um committed=false explícito é decisão do agente (teste vermelho, arquivo alheio).
+      retry = (state.get("in_worktree") and not state.get("finish_retried")
+               and evidence["commit_reason"] == "dirty_worktree"
+               and evidence["marker_status"] != "false")
+      if not retry:
+          return {"_finish_next": "summary"}
+      dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"],
+                             cwd=state.get("repo_path", "."), capture_output=True, text=True).stdout.rstrip()
+      print(f"finish_story: arquivos sem commit, nova tentativa única:\n{dirty}")
+      return {"finish_retried": True, "finish_dirty": dirty, "_finish_next": "retry"}
+    goto:
+      - if: "state.get('_finish_next') == 'retry'"
+        to: finish_story
+      - to: summary
 
   - name: summary
     description: Sintetiza o status final da story
@@ -1012,6 +1052,6 @@ edges:
   - from: fix_review
     to: post_fix
   - from: finish_story
-    to: summary
+    to: check_finish
   - from: summary
     to: __end__

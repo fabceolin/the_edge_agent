@@ -144,6 +144,44 @@ def _resolve_positive_float(value: Any, default: Optional[float] = None) -> Opti
     return parsed if parsed > 0 else default
 
 
+def _claude_stream_result(stdout: str) -> Optional[Dict[str, Any]]:
+    """Return the final ``result`` event of ``claude --output-format stream-json``."""
+    result = None
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            result = event
+    return result
+
+
+def _claude_stream_summary(line: str) -> str:
+    """Render one ``stream-json`` event for a person who watches the terminal."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return line
+    if not isinstance(event, dict):
+        return line
+    if event.get("type") == "result":
+        return str(event.get("result") or "") + "\n"
+    message = event.get("message")
+    blocks = message.get("content") if isinstance(message, dict) else None
+    if event.get("type") != "assistant" or not isinstance(blocks, list):
+        return ""
+    parts = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            parts.append(str(block.get("text") or ""))
+        elif block.get("type") == "tool_use":
+            parts.append(f"[{block.get('name')}]")
+    return "".join(f"{part}\n" for part in parts if part)
+
+
 def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
     """
     Register LLM actions into the provided registry.
@@ -518,6 +556,9 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         provider_timeout = (
             timeout if timeout is not None else config.get("timeout", 300)
         )
+        if isinstance(provider_timeout, str):
+            # A templated YAML value can arrive as text.
+            provider_timeout = _resolve_positive_float(provider_timeout, default=300.0)
         provider_idle_timeout = _resolve_positive_float(
             kwargs.get("idle_timeout")
             if kwargs.get("idle_timeout") is not None
@@ -558,6 +599,10 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
             for a in args
         ]
         full_command = [command] + processed_args
+
+        # `claude -p` prints only at the end with the text and json formats, so
+        # idle_timeout kills a healthy agent. stream-json prints every event.
+        claude_stream = "stream-json" in full_command
 
         # Check if prompt was passed as arg (contains {prompt} placeholder)
         prompt_in_args = any("{prompt}" in str(a) for a in args)
@@ -653,6 +698,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                 sel = selectors.DefaultSelector()
                 stdout_chunks: list = []
                 stderr_chunks: list = []
+                stream_tail = ""
                 try:
                     sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
                     sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
@@ -760,6 +806,14 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                             if key.data == "stdout":
                                 stdout_chunks.append(text_chunk)
                                 if verbose:
+                                    if claude_stream:
+                                        *lines, stream_tail = (
+                                            stream_tail + text_chunk
+                                        ).split("\n")
+                                        text_chunk = "".join(
+                                            _claude_stream_summary(line)
+                                            for line in lines
+                                        )
                                     sys.stderr.write(text_chunk)
                                     sys.stderr.flush()
                             else:
@@ -804,13 +858,34 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     kill_proc_fallback=False,
                 )
 
+            stream_result = _claude_stream_result(stdout) if claude_stream else None
+
             if proc.returncode != 0:
+                detail = stderr
+                if stream_result is not None and not stderr.strip():
+                    detail = str(stream_result.get("result") or "")
                 return {
-                    "error": f"Shell command failed (exit {proc.returncode}): {stderr}",
+                    "error": f"Shell command failed (exit {proc.returncode}): {detail}",
                     "success": False,
                 }
 
             content = stdout.strip()
+            if claude_stream:
+                if stream_result is None:
+                    return {
+                        "error": "The stream-json output has no result event",
+                        "success": False,
+                    }
+                if stream_result.get("is_error"):
+                    return {
+                        "error": str(
+                            stream_result.get("result")
+                            or stream_result.get("subtype")
+                            or "The stream-json result is an error"
+                        ),
+                        "success": False,
+                    }
+                content = json.dumps({"result": "", **stream_result})
             usage_dict: Dict[str, Any] = {}
             cost_usd: Optional[float] = None
             model_usage = None

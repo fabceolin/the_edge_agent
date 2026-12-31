@@ -112,6 +112,10 @@ description: |
       a base mais antiga, todas as stories e os achados abertos.
     batch_review_timeout (int, default 1800): timeout (s) por lote de review.
     batch_review_fix_timeout (int, default 3600): timeout (s) do agente de fix consolidado.
+    dev_timeout (int, default 7200): timeout (s) do agente de desenvolvimento de cada story.
+    dev_idle_timeout (int, default 1800): segundos sem saída até encerrar esse agente.
+    suite_timeout (int, default 1800): timeout (s) da suíte completa (`test_command`) no batch
+      review e no verify_epic.
     batch_review_extra_rules (str, opcional): regras extras de segurança/revisão do repo
       injetadas nos prompts de review e fix em lote.
     review_handoff (str, "block"|"manual"; default: manual quando max_review_cycles<=1,
@@ -219,6 +223,9 @@ state_schema:
   batch_review_output_dir: str
   batch_review_timeout: int
   batch_review_fix_timeout: int
+  dev_timeout: int
+  dev_idle_timeout: int
+  suite_timeout: int
   batch_review_extra_rules: str
   batch_review_result: dict
   batch_review_report_path: str
@@ -378,6 +385,9 @@ settings:
         - "high"
         - "--autocompact"
         - "1M"
+        - "--output-format"
+        - "stream-json"
+        - "--verbose"
       stdin_mode: pipe
       verbose: true
       timeout: 7200
@@ -1604,6 +1614,8 @@ nodes:
           "review_harness_command": review_harness_command,
           "test_command": "" if defer_tests else state.get("test_command", ""),
           "defer_tests": defer_tests,
+          "dev_timeout": int(state.get("dev_timeout") or 7200),
+          "dev_idle_timeout": int(state.get("dev_idle_timeout") or 1800),
           "target_branch": target_branch,
           "create_if_missing": False,  # PREP já criou tudo
           "max_review_cycles": review_cycles,
@@ -1847,7 +1859,7 @@ nodes:
       except subprocess.TimeoutExpired:
           # O --from-dot não propaga SIGTERM pros nós em tmux → story-cycles órfãos.
           # Matar a session limpa os nós pendentes antes de reportar o timeout.
-          subprocess.run(["tmux", "kill-session", "-t", session_name],
+          subprocess.run(["tmux", "kill-session", "-t", f"={session_name}"],
                          capture_output=True)
           print(f"run_waves: TIMEOUT após {dot_timeout}s — session tmux '{session_name}' morta.")
           return {"run_waves_results": {"rc": -1, "stdout": "", "stderr": f"timeout after {dot_timeout}s",
@@ -2036,7 +2048,7 @@ nodes:
           proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True,
                                 timeout=int(state.get("dot_timeout", 86400)))
       except subprocess.TimeoutExpired:
-          subprocess.run(["tmux","kill-session","-t",session], capture_output=True)
+          subprocess.run(["tmux","kill-session","-t",f"={session}"], capture_output=True)
           print("escalate_failed: TIMEOUT — session tmux morta.")
           return {"escalations": plan, "story_routes": routes}
       combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -2655,6 +2667,7 @@ nodes:
           auto_fix=auto_fix,
           defer_tests=bool(state.get("defer_tests", False)),
           test_command=state.get("test_command", ""),
+          test_timeout=int(state.get("suite_timeout") or 1800),
           communication_language=state.get("communication_language", "Português"),
           extra_rules=str(state.get("batch_review_extra_rules") or ""),
           promote_approved=True,
@@ -2738,7 +2751,7 @@ nodes:
               # no meio da execução tornaria este verde a medição de outra árvore.
               before_suite = subprocess.run(["git","rev-parse","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
               try:
-                  r = subprocess.run(tc, shell=True, cwd=repo, capture_output=True, text=True, timeout=1800)
+                  r = subprocess.run(tc, shell=True, cwd=repo, capture_output=True, text=True, timeout=int(state.get("suite_timeout") or 1800))
                   suite_green = r.returncode == 0
                   if not suite_green:
                       print(f"Suíte NÃO verde:\n{r.stdout[-800:]}\n{r.stderr[-800:]}")

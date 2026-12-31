@@ -343,6 +343,9 @@ O cabeçalho do YAML lista todas as entradas. Esta tabela cobre o review e o age
 | `batch_review_output_dir` | veja a seção 4 | Diretório do review. |
 | `batch_review_timeout` | `1800` | Segundos por lote. |
 | `batch_review_fix_timeout` | `3600` | Segundos para a correção. |
+| `dev_timeout` | `7200` | Segundos para o agente de desenvolvimento de cada story. |
+| `dev_idle_timeout` | `1800` | Segundos sem saída até encerrar esse agente. |
+| `suite_timeout` | `1800` | Segundos para a suíte completa, no batch review e no fim do épico. |
 | `batch_review_extra_rules` | vazio | Regras do repositório para os prompts de review e correção. |
 
 ### Rotas de modelo por story
