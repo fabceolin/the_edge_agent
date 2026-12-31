@@ -545,10 +545,13 @@ def test_cli_without_base_or_metadata_warns_and_still_promotes(h: Harness, capsy
     assert (h.status()[A], h.status()[B]) == ("done", "done")
 
 
-def test_pending_pass_without_any_base_promotes_nothing(h: Harness) -> None:
+def test_pending_pass_without_any_base_promotes_nothing(h: Harness, capsys) -> None:
     write_meta(h, base_head="", integration_pending=True)
     assert cli(h) == 1
     assert h.status()[A] == "review"
+    # A base is enough: the user does not have to delete the record.
+    assert "--base-head" in capsys.readouterr().err
+    assert cli(h, "--base-head", h.base) == 0
 
 
 @pytest.mark.parametrize(
@@ -929,6 +932,131 @@ def test_pending_run_does_not_hold_a_story_after_a_clean_pass(h: Harness) -> Non
         h.integration = _pass_over(A, B, C)
         assert h.run(story_keys=[story])["promoted_done"] == [story]
     assert json.loads(path.read_text(encoding="utf-8"))["integration_pending"] is True
+
+
+# ---------------------------------------------------------------------------
+# A halt on a base or on a record tells the user which file to delete
+# ---------------------------------------------------------------------------
+
+STALE = "1" * 40
+
+
+def assert_halt(h: Harness, summary: dict, *named: Path | str, absent: tuple = ()) -> None:
+    """The halt names these texts, ends with the action, and reviews and promotes nothing."""
+    reason = summary["halt_reason"]
+    assert reason.startswith("integration pass")
+    assert all(str(text) in reason for text in named), reason
+    assert not any(str(text) in reason for text in absent), reason
+    assert reason.endswith(mod.DELETE_RECORD_ACTION)
+    assert reason in Path(summary["report_path"]).read_text(encoding="utf-8")
+    assert json.loads(Path(summary["summary_path"]).read_text(encoding="utf-8"))["halt_reason"] == reason
+    assert summary["promoted_done"] == []
+    assert (h.batches, h.passes, h.fix_prompts) == ([], [], [])
+
+
+def test_halt_names_only_the_stale_record(h: Harness, capsys) -> None:
+    healthy = record(h, "epic-1", h.base, story_keys=[A, B], integration_pending=True)
+    stale = record(h, "epic-2", STALE, story_keys=[A, C], integration_pending=True)
+    summary = h.run(defer_tests=True, test_command="touch suite-ran")
+    assert_halt(h, summary, stale, STALE, "not a commit", absent=(healthy.parent, h.out))
+    assert summary["halt_reason"] in capsys.readouterr().err
+    assert not (h.repo / "suite-ran").exists()
+    stale.unlink()
+    assert h.run()["promoted_done"] == [A, B, C]
+
+
+def test_halt_names_the_stale_record_of_the_run_itself(h: Harness) -> None:
+    git(h.repo, "switch", "-c", "side", h.base)
+    side = commit_file(h.repo, "side.py", "S = 1\n", "side")
+    git(h.repo, "switch", "main")
+    healthy = record(h, "epic-1", h.base, story_keys=[A, B], integration_pending=True)
+    write_meta(h, integration_base=side, integration_pending=True)
+    own = h.out / META
+    assert_halt(h, h.run(), own, side, "not an ancestor", absent=(healthy.parent, "--base-head"))
+    own.unlink()
+    assert h.run()["promoted_done"] == [A, B, C]
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_halt_on_unrelated_bases_names_both(h: Harness, own: bool) -> None:
+    main = head(h)
+    git(h.repo, "switch", "-c", "side", h.base)
+    side = commit_file(h.repo, "side.py", "S = 1\n", "side")
+    git(h.repo, "switch", "main")
+    git(h.repo, "merge", "--no-ff", "--no-edit", "side")
+    one = record(h, "epic-1", side, story_keys=[A, B], integration_pending=True)
+    if own:
+        write_meta(h, base_head=main, integration_pending=True)
+        summary, two = h.run(run_base_head=main), h.out / META
+    else:
+        two = record(h, "epic-2", main, story_keys=[A, C], integration_pending=True)
+        summary = h.run()
+    assert_halt(h, summary, one, side, two, main, "unrelated", absent=("--base-head",))
+    one.unlink()
+    assert h.run(run_base_head=main if own else h.base)["promoted_done"] == [A, B, C]
+
+
+def test_halt_on_a_bad_base_of_the_user_says_so(h: Harness, capsys) -> None:
+    """The first run still runs its batches. Its record then holds the bad base."""
+    git(h.repo, "switch", "-c", "side", h.base)
+    side = commit_file(h.repo, "side.py", "S = 1\n", "side")
+    git(h.repo, "switch", "main")
+    assert cli(h, "--base-head", side, stories=f"{A},{B}") == 1
+    assert len(h.batches) == 2 and h.passes == []
+    summary = json.loads((h.out / "batch-review-summary.json").read_text(encoding="utf-8"))
+    reason = summary["halt_reason"]
+    assert reason.startswith("integration pass") and reason.endswith(mod.DELETE_RECORD_ACTION)
+    assert "--base-head" in reason and side in reason and "not an ancestor" in reason
+    assert reason in capsys.readouterr().err
+    assert summary["promoted_done"] == []
+    (h.out / META).unlink()
+    h.integration = _pass_over(A, B, C)
+    assert h.run()["promoted_done"] == [A, B, C]
+
+
+def test_cli_prints_the_halt_on_stderr(h: Harness, capsys) -> None:
+    write_meta(h, base_head=STALE, integration_pending=True)
+    assert cli(h) == 1
+    err = capsys.readouterr().err
+    assert str(h.out / META) in err and mod.DELETE_RECORD_ACTION in err
+    assert h.batches == []
+
+
+@pytest.mark.parametrize("content", ["{", "{}"])
+@pytest.mark.parametrize("own", [True, False])
+def test_corrupt_record_halt_ends_with_the_action(h: Harness, capsys, own: bool, content: str) -> None:
+    path = mod.default_review_output_dir(h.repo, "epic-111" if own else "epic-9", h.base) / META
+    path.parent.mkdir(parents=True)
+    path.write_text(content, encoding="utf-8")
+    summary = h.run(output_dir="")
+    assert str(path) in summary["halt_reason"]
+    assert summary["halt_reason"].endswith(mod.DELETE_RECORD_ACTION)
+    assert summary["halt_reason"] in capsys.readouterr().err
+    assert cli(h, out=False) == 2
+    err = capsys.readouterr().err
+    assert str(path) in err and mod.DELETE_RECORD_ACTION in err
+
+
+def test_inheritance_is_reported_once(h: Harness, capsys) -> None:
+    record(h, "epic-3", h.base, story_keys=[C], integration_pending=True)  # no shared story
+    paths = [
+        record(h, "epic-1", h.base, story_keys=[A, B], integration_pending=True),
+        record(h, "epic-2", head(h), story_keys=[A, B], integration_pending=True),
+    ]
+    h.integration = _pass_over(A, B)
+    summary = h.run(story_keys=[A], run_base_head=head(h))
+    assert summary["promoted_done"] == [A]
+    section = Path(summary["report_path"]).read_text(encoding="utf-8").split("## Passe de Integração")[1]
+    captured = capsys.readouterr()
+    for text in (section, captured.out + captured.err):
+        lines = [line for line in text.splitlines() if str(paths[0].parent) in line]
+        assert len(lines) == 1
+        assert str(paths[1].parent) in lines[0] and h.base[:12] in lines[0]
+        assert "epic-3" not in lines[0]
+
+
+def test_run_without_inheritance_does_not_report_one(h: Harness) -> None:
+    assert "herdad" not in Path(h.run()["report_path"]).read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

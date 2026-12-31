@@ -87,6 +87,11 @@ DEFAULT_FIX_EFFORT: dict[str, str] = {
 INTEGRATION_BATCH_ID = "INTEGRATION"
 
 RUN_METADATA_NAME = "batch-review-run.json"
+# Ends every halt on a record: no option skips one.
+DELETE_RECORD_ACTION = (
+    f"If a run named here is obsolete, delete its {RUN_METADATA_NAME} file and repeat the review; "
+    "its open findings are lost."
+)
 
 # Replaces a secret in the printed rerun command. The CLI refuses it.
 REDACTED = "[REDACTED]"
@@ -2079,7 +2084,7 @@ def load_run_metadata(path: Path) -> dict | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        raise ValueError(f"corrupt review metadata {path}: {exc}") from exc
+        raise ValueError(f"corrupt review metadata {path}: {exc}. {DELETE_RECORD_ACTION}") from exc
     valid = (
         isinstance(meta, dict)
         and isinstance(meta.get("base_head"), str)
@@ -2094,7 +2099,9 @@ def load_run_metadata(path: Path) -> dict | None:
         and all(isinstance(k, str) for k in meta["integration_covered"])
     )
     if not valid:
-        raise ValueError(f"corrupt review metadata {path}: missing key or wrong type")
+        raise ValueError(
+            f"corrupt review metadata {path}: missing key or wrong type. {DELETE_RECORD_ACTION}"
+        )
     return meta
 
 
@@ -2149,22 +2156,42 @@ def _pending_runs(
     ]
 
 
-def _oldest_base(repo: Path, own_base: str, runs: Sequence[tuple[Path, dict]]) -> tuple[str, str]:
-    """Return ``(oldest base, "")`` of this run and the inherited ones, or ``("", reason)``.
+def _resolve_integration_base(repo: Path, bases: Sequence[tuple[str, str]]) -> tuple[str, str]:
+    """Return ``(full sha, reason)`` of the oldest base; the pass can start only without a reason.
 
-    The base of this run alone would hide the merges of the inherited runs.
+    ``bases`` has ``(source, commit)`` of this run and of the runs that it inherits:
+    the base of this run alone would hide their merges. The reason names only the
+    sources to correct.
     """
-    bases = {meta["integration_base"] for _, meta in runs} | ({own_base} if own_base else set())
-    in_history = all(b and is_ancestor(repo, b) for b in bases)
-    if in_history and all(
-        is_ancestor(repo, a, b) or is_ancestor(repo, b, a) for a, b in combinations(bases, 2)
-    ):
-        return next(b for b in bases if all(is_ancestor(repo, b, other) for other in bases)), ""
-    named = [f"{run_dir} ({meta['integration_base'] or 'no base'})" for run_dir, meta in runs]
-    return "", (
-        f"integration pass not run: the base of this run ({own_base or 'no base'}) and of the "
-        f"pending runs that it inherits are not on one line of history up to HEAD: {', '.join(named)}"
-    )
+    named, shas = [], []
+    for source, base in bases:
+        sha = branch_tip(repo, base) if base else ""
+        if not base:
+            named.append(f"{source}: there is no base commit")
+        elif not sha:
+            named.append(f"{source}: {base} is not a commit of this repository")
+        elif not is_ancestor(repo, sha):
+            named.append(f"{source}: {base} is not an ancestor of HEAD")
+        else:
+            shas.append((source, sha))
+    problem, oldest = "unusable base", ""
+    if not named:
+        unrelated = {
+            item
+            for pair in combinations(shas, 2)
+            if not (is_ancestor(repo, pair[0][1], pair[1][1]) or is_ancestor(repo, pair[1][1], pair[0][1]))
+            for item in pair
+        }
+        named = [f"{source}: {sha}" for source, sha in shas if (source, sha) in unrelated]
+        problem = "these bases are valid but unrelated to each other"
+    if not named:
+        oldest = next(b for _, b in shas if all(is_ancestor(repo, b, other) for _, other in shas))
+        if oldest == _git_out(repo, "rev-parse", "HEAD"):
+            named = [f"{source}: there are no commits after {sha}" for source, sha in shas]
+            problem = "nothing to review"
+    if not named:
+        return oldest, ""
+    return oldest, f"integration pass not run: {problem}: {'; '.join(named)}. {DELETE_RECORD_ACTION}"
 
 
 def _open_finding(raw: Mapping[str, Any]) -> ReviewFinding:
@@ -2306,6 +2333,11 @@ def render_consolidated_report(summary: dict) -> str:
         lines.extend(["", "## Passe de Integração", "", f"- **Resultado:** {result}"])
         if integration["reason"]:
             lines.append(f"- **Motivo:** {integration['reason']}")
+        if summary.get("integration_inherited"):
+            lines.append(
+                f"- **Execuções herdadas:** {', '.join(f'`{d}`' for d in summary['integration_inherited'])}; "
+                f"o passe começa no commit `{summary['integration_base'][:12]}`"
+            )
         integration_findings = summary.get("integration_findings", [])
         lines.extend([f"- **Achados em aberto:** {len(integration_findings)}", ""])
         for f in integration_findings:
@@ -2340,18 +2372,6 @@ def render_consolidated_report(summary: dict) -> str:
 # ---------------------------------------------------------------------------
 # End-to-end orchestrator
 # ---------------------------------------------------------------------------
-
-
-def _resolve_integration_base(repo: Path, base: str) -> tuple[str, str]:
-    """Return ``(short sha, "")``, or ``("", reason)`` when ``base..HEAD`` shows nothing."""
-    if not base:
-        return "", "integration pass not run: run_base_head is empty"
-    if not is_ancestor(str(repo), base):
-        return "", f"integration pass not run: run_base_head {base!r} is not an ancestor of HEAD"
-    sha = _git_out(repo, "rev-parse", f"{base}^{{commit}}")
-    if sha == _git_out(repo, "rev-parse", "HEAD"):
-        return "", f"integration pass not run: no commits after run_base_head {base!r}"
-    return sha[:12], ""
 
 
 def _outside_integration_keys(
@@ -2486,7 +2506,7 @@ def execute_batch_review(
     # An unreadable record can hide an open integration verdict: review nothing.
     halt_reason = record_error
     if record_error:
-        print(f"batch_review: FAIL-CLOSED: {halt_reason}", flush=True)
+        print(f"batch_review: FAIL-CLOSED: {halt_reason}", file=sys.stderr, flush=True)
     suite_green: bool | None = None
     verified_head = ""
     suite_failure_output = ""
@@ -2494,10 +2514,23 @@ def execute_batch_review(
 
     recorded_runs = [*([previous] if previous else []), *(meta for _, meta in inherited)]
     pass_base = (previous["integration_base"] if previous else "") or base_head
-    inherited_error = ""
+    pass_bases = [(str(run_dir / RUN_METADATA_NAME), meta["integration_base"]) for run_dir, meta in inherited]
+    if pass_base or not inherited:
+        own_source = str(metadata_path)
+        if not previous or not previous["integration_base"]:
+            own_source = f"--base-head of this run (correct it; {metadata_path} now records it)"
+        pass_bases.insert(0, (own_source, pass_base))
+    oldest_base, base_error = _resolve_integration_base(repo_path, pass_bases)
     if inherited:
-        oldest_base, inherited_error = _oldest_base(repo_path, pass_base, inherited)
         pass_base = oldest_base or pass_base
+        if config.integration_pass and not base_error:
+            print(
+                "batch_review: this run inherits the pending integration pass of "
+                f"{', '.join(str(run_dir) for run_dir, _ in inherited)}; "
+                f"the pass starts from {pass_base[:12]}",
+                file=sys.stderr,
+                flush=True,
+            )
     open_before: list[dict] = []
     for finding in (f for meta in recorded_runs for f in meta["integration_open"]):
         if finding not in open_before:
@@ -2549,6 +2582,20 @@ def execute_batch_review(
     if own_record_ok:
         _write_json_atomic(metadata_path, metadata)
 
+    def pass_is_due() -> bool:
+        return config.integration_pass and (
+            integration_forced
+            or integration_pass_is_due(
+                repo_path, metadata, config.sprint_status_path, config.story_keys
+            )
+        )
+
+    # No review can correct the base of a record.
+    if recorded_runs and base_error and not halt_reason and pass_is_due():
+        integration.update(ok=False, reason=base_error)
+        halt_reason = base_error
+        print(f"batch_review: FAIL-CLOSED: {halt_reason}", file=sys.stderr, flush=True)
+
     # When tests were deferred during waves, measure the merged tree upfront so
     # reviewers and the fix agent have ground-truth integration test status.
     if config.defer_tests and config.test_command and not halt_reason:
@@ -2590,17 +2637,12 @@ def execute_batch_review(
             max_stories=config.max_stories_per_batch,
             num_providers=len(config.providers),
         )
-        integration_due = config.integration_pass and (
-            integration_forced
-            or integration_pass_is_due(
-                repo_path, metadata, config.sprint_status_path, config.story_keys
-            )
-        )
+        integration_due = pass_is_due()
         if integration_due and not integration_stories:
             # Resolved once: a symbolic base must not move with the fix commits.
-            integration_base, base_error = _resolve_integration_base(repo_path, pass_base)
-            if inherited_error:
-                integration_base, base_error = "", inherited_error
+            # Not before this round: a fix commit can come after a base that was HEAD.
+            oldest_base, base_error = _resolve_integration_base(repo_path, pass_bases)
+            integration_base = "" if base_error else oldest_base[:12]
             integration.update(ok=not base_error, reason=base_error)
             # The whole run, with story_keys: no pending story may skip the pass.
             integration_stories = discover_story_review_inputs(
@@ -2887,7 +2929,7 @@ def execute_batch_review(
                 + ", ".join(outside_keys)
             )
         if halt_reason:
-            print(f"batch_review: FAIL-CLOSED: {halt_reason}", flush=True)
+            print(f"batch_review: FAIL-CLOSED: {halt_reason}", file=sys.stderr, flush=True)
 
     # Categorize final verdicts.
     approved = sorted(k for k, v in final_verdicts.items() if v.verdict == "APPROVED")
@@ -2960,6 +3002,8 @@ def execute_batch_review(
         "verdicts": {k: asdict(v) for k, v in sorted(final_verdicts.items(), key=lambda kv: _natural_key(kv[0]))},
         "open_findings": open_findings,
         "integration": integration,
+        "integration_base": metadata["integration_base"],
+        "integration_inherited": [] if base_error else [str(run_dir) for run_dir, _ in inherited],
         "integration_findings": [asdict(f) for f in integration_findings],
         "suite_green": suite_green,
         "suite_status": suite_status,
@@ -3168,7 +3212,7 @@ def _cli_config(args: argparse.Namespace) -> BatchReviewConfig:
         if (
             not integration_pass
             or not inherits
-            and (len(batches) < 2 or _resolve_integration_base(repo, base_head)[1])
+            and (len(batches) < 2 or _resolve_integration_base(repo, [("--base-head", base_head)])[1])
         ):
             warning += "; the integration pass will not run"
     elif pass_due and not integration_pass:
