@@ -15,6 +15,7 @@ from the_edge_agent.bmad_epic_waves_batch_review import (
     ReviewBatch,
     StoryReviewInput,
     StoryVerdict,
+    build_integration_review_prompt,
     combine_verdicts,
     execute_batch_review,
     parse_integration_report,
@@ -393,45 +394,206 @@ def _parse(md: str, keys: tuple[str, ...] = (A, B, C)):
     return parse_integration_report(md, ReviewBatch(INTEGRATION_BATCH_ID, "Epic", "111", stories))
 
 
+def _reopened(parsed) -> set[str]:
+    return {k for k, v in parsed.verdicts.items() if v.verdict == "CHANGES_REQUESTED"}
+
+
 @pytest.mark.parametrize("severity", ["CRITICAL", "HIGH", "MEDIUM"])
 def test_parser_reopens_stories_from_heading_and_line(severity: str) -> None:
-    parsed = _parse(report(ALL_OK, finding("111-2", "`111-3-beta` e 999-9", severity)))
+    parsed = _parse(report(ALL_OK, finding("111-2", "`111-3-beta`", severity)))
     assert parsed.table_found and not parsed.missing_keys
-    assert {k: v.verdict for k, v in parsed.verdicts.items()} == {
-        A: "CHANGES_REQUESTED",
-        B: "CHANGES_REQUESTED",
-        C: "APPROVED",
-    }
+    assert _reopened(parsed) == {A, B}
+    assert parsed.verdicts[C].verdict == "APPROVED"
     assert parsed.findings[0].location == "beta.py:1"
-    assert any("999-9" in w for w in parsed.warnings)
+    assert parsed.findings[0].title == "Schema divergente"
 
 
+def test_parser_accepts_a_well_formed_report_with_two_findings() -> None:
+    first = finding("111-2", "111-2, 111-3", "HIGH", "Rota duplicada")
+    second = finding("111-4", "111-4", "MEDIUM", "Config divergente")
+    rows = {k: "CHANGES_REQUESTED" for k in (A, B, C)}
+    parsed = _parse(report(rows, first + "---\n\n" + second))
+    assert parsed.table_found is True
+    assert parsed.warnings == ()
+    assert [(f.title, f.involved_keys) for f in parsed.findings] == [
+        ("Rota duplicada", (A, B)),
+        ("Config divergente", (C,)),
+    ]
+    assert _reopened(parsed) == {A, B, C}
+
+
+def test_parser_accepts_the_format_that_the_prompt_states() -> None:
+    stories = tuple(StoryReviewInput(k, SHORT[k], "111", f"{k}.md") for k in (A, B, C))
+    prompt = build_integration_review_prompt(
+        ReviewBatch(INTEGRATION_BATCH_ID, "Epic", "111", stories),
+        repo_path="/repo",
+        base_sha="a" * 12,
+        head_sha="b" * 12,
+    )
+    model = prompt.split("Modelo de um achado:\n")[1]
+    model = model.replace("<story_id>", "111-2", 2).replace("<story_id>", "111-3")
+    parsed = _parse(report(ALL_OK, model))
+    assert parsed.table_found is True
+    assert _reopened(parsed) == {A, B}
+    sentence = prompt.split("só esta frase: `")[1].split("`")[0]
+    assert _parse(report(ALL_OK, sentence)).table_found is True
+
+
+INVOLVED = "- **Stories envolvidas:** 111-2, 111-3\n"
+BODY = "- **Impacto:** quebra.\n"
+
+
+@pytest.mark.parametrize("line", ["", "- **Stories envolvidas:** 111-2\n", INVOLVED])
 @pytest.mark.parametrize(
     "heading",
     [
-        "### [HIGH] [111-2, 111-3] Rota duplicada - `a.py:1`",
-        "### [HIGH] [111-2] [111-3] Rota duplicada \u2014 `a.py:1`",
-        "## [HIGH] [111-2, 111-3] Rota duplicada",
-        "### HIGH 111-2, 111-3 Rota duplicada",
-        "#### 1. **[HIGH]** [`111-2`/`111-3`] Rota duplicada",
+        "### [HIGH] [111-2] Contrato entre 111-2 e 111-3 diverge - `a.py:1`",
+        "### [HIGH] 111-2 e 111-3 divergem",
+        "### [HIGH] [111-2] \u2194 [111-3] Contrato",
+        "### [HIGH] [111-2] x [111-3] Contrato",
+        "### [HIGH] 111-2..111-3 Contrato",
+        "### [HIGH] [111-2..111-3] Contrato",
+        "### [HIGH] [111-2, 111-3] Contrato",
+        "### [HIGH] [111-2] Contrato com 111\u20113",
+        "### [CRÍTICO] [111-2] Contrato",
+        "### [ALTO] [111-2] Contrato",
+        "### Achado 1: [HIGH] [111-2] Contrato",
+        "### \U0001f534 [HIGH] [111-2] Contrato",
+        "### [111-2] [HIGH] Contrato",
+        "**[HIGH] [111-2] Contrato**",
+        "- **[HIGH] [111-2] Contrato**",
+        "1. **[HIGH]** [111-2] Contrato",
+        "## [HIGH] [111-2, 111-3] Contrato",
+        "### HIGH 111-2, 111-3 Contrato",
     ],
 )
-def test_parser_never_drops_a_heading_with_several_stories(heading: str) -> None:
-    parsed = _parse(report(ALL_OK, heading + "\n- **Impacto:** x\n"))
-    assert parsed.findings[0].involved_keys == (A, B)
-    assert parsed.findings[0].title == "Rota duplicada"
-    assert parsed.verdicts[C].verdict == "APPROVED"
+def test_finding_heading_reopens_its_stories_or_invalidates(heading: str, line: str) -> None:
+    parsed = _parse(report(ALL_OK, f"{heading}\n{line}{BODY}"))
+    # The heading or the line names both stories in every valid combination.
+    both = "111-3" in heading.replace("\u2011", "-") or line == INVOLVED
+    assert not parsed.table_found or _reopened(parsed) == ({A, B} if both else {A})
+    if not line:
+        assert parsed.table_found is False
 
 
 @pytest.mark.parametrize(
-    "findings",
-    [finding("999-9", None), "### [HIGH] Rota duplicada sem story\n", finding("111-2", "")],
+    "tail",
+    [
+        "### Achado 2: [HIGH] Y\n" + BODY,
+        "### [CRÍTICO] [111-4] Y\n" + BODY,
+        "**[HIGH] [111-4] Y**\n",
+        "- **[Médio] [111-4] Y**\n",
+        "- **Stories envolvidas:** 111-4\n",
+        "1. Stories envolvidas: 111-4\n",
+        "## Conclusão\ntexto\n",
+        "Nenhum achado CRITICAL, HIGH ou MEDIUM verificado no HEAD.\n",
+    ],
 )
-def test_parser_rejects_findings_it_cannot_attribute(findings: str) -> None:
-    assert _parse(report(ALL_OK, findings)).table_found is False
-    # Not even a single-story pass may guess the story, except when the heading names it.
-    if "999-9" in findings:
-        assert _parse(report({A: "APPROVED"}, findings), (A,)).table_found is False
+def test_unrecognized_content_after_a_valid_finding_invalidates(tail: str) -> None:
+    assert _parse(report(ALL_OK, finding("111-2", "111-2") + tail)).table_found is False
+
+
+@pytest.mark.parametrize(
+    "involved",
+    [
+        "",
+        "999-9",
+        "111-2, 999-9",
+        "111-2 e 111-3",
+        "111-2..111-3",
+        "111-2,\n  111-3",
+        "111-2\n  111-3",
+        "111-2\n\n111-3",
+        "111-2\n  - 111-3",
+        "111-2\n- 111-3",
+        "111-2\n- **`111-3`**",
+    ],
+)
+def test_malformed_story_line_invalidates(involved: str) -> None:
+    assert _parse(report(ALL_OK, finding("111-2", involved))).table_found is False
+
+
+@pytest.mark.parametrize("heading", ["999-9", "111-2, 999-9"])
+def test_unknown_id_in_the_heading_bracket_invalidates(heading: str) -> None:
+    assert _parse(report(ALL_OK, finding(heading, "111-2"))).table_found is False
+
+
+def test_single_story_pass_does_not_guess_the_story() -> None:
+    md = report({A: "APPROVED"}, finding("999-9", "999-9"))
+    assert _parse(md, (A,)).table_found is False
+
+
+@pytest.mark.parametrize(
+    "text", ["Um achado.", "Nenhum achado em 111-2, mas 111-3 quebra o contrato.", "```"]
+)
+def test_unaccounted_text_in_the_findings_section_invalidates(text: str) -> None:
+    assert _parse(report(ALL_OK, text)).table_found is False
+
+
+@pytest.mark.parametrize("extra", ["## Achados\n", "### [CRÍTICO] [111-2] X\n", INVOLVED])
+def test_finding_outside_its_section_invalidates(extra: str) -> None:
+    md = report(ALL_OK, "").replace("## Achados Verificados", extra + "\n## Achados Verificados")
+    assert _parse(md).table_found is False
+
+
+def test_missing_findings_section_needs_a_clean_table() -> None:
+    def table_only(**row) -> str:
+        cells = {"v": "APPROVED", "m": 0, **row}
+        rows = [(SHORT[k], "APPROVED", 0, 0, 0, "x") for k in (A, C)]
+        rows.append((SHORT[B], cells["v"], 0, 0, cells["m"], "x"))
+        return make_report(rows).split("## Achados")[0]
+
+    assert _parse(table_only()).table_found is True
+    assert _parse(table_only(v="CHANGES_REQUESTED")).table_found is False
+    assert _parse(table_only(m=1)).table_found is False
+    assert _parse(table_only(m=1) + "## Achados Verificados\n").table_found is False
+
+
+def test_story_ids_match_as_whole_tokens() -> None:
+    keys = ("111-1-a", "111-10-b")
+    stories = tuple(
+        StoryReviewInput(k, "-".join(k.split("-")[:2]), "111", f"{k}.md") for k in keys
+    )
+    batch = ReviewBatch(INTEGRATION_BATCH_ID, "Epic", "111", stories)
+    md = report(
+        {"111-1": "APPROVED", "111-10": "APPROVED"},
+        finding("111-10", "111-10", title="Contrato da 111-10"),
+    )
+    parsed = parse_integration_report(md, batch)
+    assert parsed.table_found is True
+    assert _reopened(parsed) == {"111-10-b"}
+
+
+def test_translated_severity_calls_the_fallback_provider(h: Harness) -> None:
+    bad = report(ALL_OK, finding("111-2", "111-2, 111-3", "CRÍTICO"))
+    h.integration = lambda rnd, spec: (
+        0,
+        bad if spec.harness == "claude" else approve(*h.keys),
+        "",
+    )
+    summary = h.run(fallback_providers=[ProviderSpec("codex", "gpt-5.6-sol")])
+    assert [p[1] for p in h.passes] == ["claude", "codex"]
+    assert summary["promoted_done"] == [A, B, C]
+
+
+def test_translated_severity_from_every_provider_promotes_nothing(h: Harness) -> None:
+    h.integration = lambda rnd, spec: (
+        0,
+        report(ALL_OK, finding("111-2", "111-2, 111-3", "CRÍTICO")),
+        "",
+    )
+    summary = h.run(fallback_providers=[ProviderSpec("codex", "gpt-5.6-sol")])
+    assert [p[1] for p in h.passes] == ["claude", "codex"]
+    assert summary["promoted_done"] == []
+    assert summary["halt_reason"].startswith("integration pass")
+
+
+def test_pending_story_missing_from_the_given_list_is_still_reviewed(h: Harness) -> None:
+    h.integration = lambda rnd, spec: (0, report(ALL_OK, finding("111-2", "111-2")), "")
+    summary = h.run(story_keys=[A, B], integration_story_keys=[C], max_rounds=1, auto_fix=False)
+    assert all(k in h.passes[0][2] for k in (A, B, C))
+    assert summary["changes_requested"] == [A]
+    assert summary["promoted_done"] == [B]
 
 
 def test_parser_fails_closed_on_approved_row_with_medium_count() -> None:

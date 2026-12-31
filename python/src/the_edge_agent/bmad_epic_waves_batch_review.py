@@ -200,7 +200,7 @@ class BatchReviewConfig:
     # stories. It runs when round 1 has more than one batch, or when forced.
     integration_pass: bool = False
     integration_force: bool = False
-    integration_story_keys: list[str] = field(default_factory=list)  # empty: story_keys
+    integration_story_keys: list[str] = field(default_factory=list)  # added to story_keys
 
 
 # ---------------------------------------------------------------------------
@@ -724,7 +724,7 @@ Other reviewers already check each story against its own acceptance criteria. Do
 ## NOISE FILTER (CRITICAL)
 - Do NOT report style nits, cosmetic preferences, doc wording, or speculative "what-if" issues.
 - Report ONLY **CRITICAL**, **HIGH**, and genuinely impactful **MEDIUM** defects that you **verified directly in the files at HEAD `{head_sha}`** with exact `path:line`.
-- Every reported finding reopens ALL the stories that it names. Name each story that must change or be reviewed again, and no other.
+- Every reported finding reopens ALL the stories that its heading and its `Stories envolvidas` line name. Name each story that must change or be reviewed again, and no other.
 - A story that no finding names has the verdict `APPROVED`.
 - If you cannot read the range `{commit_range}`, do NOT approve: explain the problem and omit the verdict table.
 
@@ -742,10 +742,16 @@ Other reviewers already check each story against its own acceptance criteria. Do
 
 ## Achados Verificados
 
-(Se não houver nenhum achado verificado, escreva exatamente: `Nenhum achado CRITICAL, HIGH ou MEDIUM verificado no HEAD.`.)
+(Regras desta seção. NÃO copie estas regras para a resposta. Um parser estrito lê a seção: qualquer linha fora do formato invalida o relatório inteiro.)
+- Sem achados: a seção contém só esta frase: `{_NO_FINDING_SENTENCE}`
+- Com achados: a seção contém só blocos iguais ao modelo abaixo, um por achado, sem introdução, conclusão, bloco de código ou outro título.
+- A severidade fica em inglês, em maiúsculas e entre colchetes: `[CRITICAL]`, `[HIGH]` ou `[MEDIUM]`. Não traduza, não numere o título e não use emoji.
+- Cada achado tem exatamente uma linha `- **Stories envolvidas:**`, com todos os IDs na mesma linha, separados só por vírgula, sem nenhum outro texto. Use só os IDs da tabela.
+- Não use uma severidade entre colchetes nem o texto `Stories envolvidas` em outro ponto do achado.
+- Não escreva nada depois do último achado.
 
-Para cada achado:
-### [CRITICAL|HIGH|MEDIUM] [<story_id>] Título curto - `caminho/arquivo:linha`
+Modelo de um achado:
+### [HIGH] [<story_id>] Título curto - `caminho/arquivo:linha`
 - **Stories envolvidas:** <story_id>, <story_id>
 - **Prova no HEAD:** <o que está literalmente no código atual, nos dois lados>
 - **Impacto:** <falha real causada pela combinação das stories>
@@ -1045,35 +1051,163 @@ def parse_batch_review_report(
     )
 
 
-_INTEGRATION_HEADING_RE = re.compile(
-    r"^#{2,6}\s+(?:\d+[.)]\s*)?[*`\[\s]*(CRITICAL|HIGH|MEDIUM)\b[*`\]:\s]*(.*)$", re.I
+_FINDINGS_HEADER_RE = re.compile(
+    r"^##\s+(?:achados\s+verificados|verified\s+findings|findings)\b", re.I
 )
-_INVOLVED_LINE_RE = re.compile(
-    r"^[-*\s]*(?:stories\s+envolvidas|hist[óo]rias\s+envolvidas|involved\s+stories|stories\s+involved)\b(.*)$",
-    re.I,
-)
-_STORY_ID_RE = r"[A-Za-z0-9_.]+(?:-[A-Za-z0-9_.]+)+"
-# Story ids that open a finding heading: "[1-2, 1-3]", "[1-2] [1-3]" or "1-2, 1-3".
-_LEADING_STORIES_RE = re.compile(
-    rf"^((?:\[[^\]]*\]\s*)+|`?{_STORY_ID_RE}`?(?:\s*[,/&+]\s*`?{_STORY_ID_RE}`?)*)\s*(.*)$"
-)
+# The one accepted finding heading and the one accepted story line. Do not widen
+# them: any other shape makes the integration report invalid.
+_INTEGRATION_HEADING_RE = re.compile(r"^###\s+\[(CRITICAL|HIGH|MEDIUM)\]\s+(\S.*)$")
+_INVOLVED_LINE_RE = re.compile(r"^-\s+\*\*Stories envolvidas:\*\*\s*(.*)$")
+_INVOLVED_LABEL = "stories envolvidas"
+_NO_FINDING_SENTENCE = "Nenhum achado CRITICAL, HIGH ou MEDIUM verificado no HEAD."
 _TITLE_LOCATION_RE = re.compile(r"^(.*?)(?:\s+[\u2014\u2013-]\s+`([^`]+)`)?\s*$")
+_HORIZONTAL_RULE_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
+_ANY_HEADING_RE = re.compile(r"^[\s>*-]*#{1,6}(?:\s|$)")
+# English and Portuguese, only to detect a finding written in the wrong format.
+_SEVERITY_MARKER_RE = re.compile(
+    r"\[[\s*`]*(?:critical|high|medium|low|cr[ií]tic[oa]|alt[oa]|m[eé]di[oa]|baix[oa])[\s*`]*\]", re.I
+)
+_HYPHENS = str.maketrans({"\u2010": "-", "\u2011": "-"})
 
 
-def _named_stories(text: str, batch: ReviewBatch) -> tuple[list[StoryReviewInput], list[str]]:
-    """Return ``(stories of the batch named in text, ids that match no story)``."""
-    known: list[StoryReviewInput] = []
-    unknown: list[str] = []
-    by_id = {i.lower(): s for s in batch.stories for i in (s.short_id, s.key)}
-    for token in re.findall(r"[A-Za-z0-9_.-]+", text):
-        token = token.strip(".-")
-        story = by_id.get(token.lower())
-        if story is None:
-            if re.fullmatch(_STORY_ID_RE, token):
-                unknown.append(token)
-        elif story not in known:
-            known.append(story)
-    return known, unknown
+def _parse_story_list(text: str, by_id: Mapping[str, str]) -> tuple[list[str], list[str]]:
+    """Split a comma-separated id list into ``(story keys, invalid tokens)``."""
+    keys: list[str] = []
+    invalid: list[str] = []
+    for token in re.split(r"\s*,\s*|\s+", text.translate(_HYPHENS).strip()):
+        key = by_id.get(token.strip("`*[]").lower())
+        if key is None:
+            invalid.append(token)
+        elif key not in keys:
+            keys.append(key)
+    return keys, invalid
+
+
+def _parse_integration_findings(
+    markdown: str, batch: ReviewBatch, round_num: int
+) -> tuple[list[ReviewFinding], bool, list[str]]:
+    """Account for every line of the findings section.
+
+    Return ``(findings, section_has_content, errors)``. Any error makes the
+    report invalid: a line that is not understood may be a lost finding.
+    """
+    by_id = {i.lower(): st.key for st in batch.stories for i in (st.short_id, st.key)}
+    short_ids = {st.key: st.short_id for st in batch.stories}
+    errors: list[str] = []
+    raw_findings: list[dict[str, Any]] = []
+    no_finding = False
+    in_section = False
+    after_story_line = False
+
+    for number, line in enumerate(markdown.splitlines(), 1):
+        stripped = line.strip()
+
+        def _error(reason: str) -> None:
+            errors.append(f"line {number}: {reason}: {stripped[:120]!r}")
+
+        if not stripped:
+            continue
+        if _VERDICT_HEADER_RE.match(stripped):
+            in_section = False
+            continue
+        if not in_section and _FINDINGS_HEADER_RE.match(stripped):
+            in_section = True
+            continue
+        has_label = _INVOLVED_LABEL in " ".join(stripped.lower().split())
+        if not in_section:
+            # A finding outside its section would be lost.
+            if stripped.startswith("##") or _SEVERITY_MARKER_RE.search(stripped) or has_label:
+                _error("finding or heading outside the findings section")
+            continue
+        if _HORIZONTAL_RULE_RE.match(stripped):
+            after_story_line = False
+            continue
+
+        heading = _INTEGRATION_HEADING_RE.match(stripped)
+        if heading:
+            after_story_line = False
+            text = heading.group(2).translate(_HYPHENS)
+            if _SEVERITY_MARKER_RE.search(text) or has_label:
+                _error("malformed finding heading")
+            stories = [
+                key
+                for story_id, key in by_id.items()
+                if re.search(rf"(?<!\w)(?<!\w-){re.escape(story_id)}(?!-?\w)", text.lower())
+            ]
+            bracket = re.match(r"\[([^\]]*)\]\s*(.*)$", text)
+            if bracket:
+                _, unknown = _parse_story_list(bracket.group(1), by_id)
+                if unknown:
+                    _error(f"unknown story ids {unknown}")
+                text = bracket.group(2)
+            title = _TITLE_LOCATION_RE.match(text)
+            raw_findings.append(
+                {
+                    "severity": heading.group(1),
+                    "stories": list(dict.fromkeys(stories)),
+                    "title": (title.group(1) if title else text).strip(),
+                    "location": (title.group(2) if title else "") or "",
+                    "body": [],
+                    "story_lines": 0,
+                }
+            )
+            continue
+        if stripped.strip("`*_.") == _NO_FINDING_SENTENCE.rstrip("."):
+            no_finding = True
+            continue
+        if not raw_findings:
+            _error("text that belongs to no finding")
+            continue
+
+        current = raw_findings[-1]
+        current["body"].append(line)
+        if _ANY_HEADING_RE.match(stripped) or _SEVERITY_MARKER_RE.search(stripped):
+            _error("unrecognized finding or heading")
+        if after_story_line:
+            # The list ends on its own line: only a labelled bullet may follow it.
+            first_word = re.match(r"^[-*]\s+[^\w]*([\w.-]+)", stripped.translate(_HYPHENS))
+            if (
+                first_word is None
+                or first_word.group(1)[0].isdigit()
+                or first_word.group(1).lower() in by_id
+            ):
+                _error("story list continues on another line")
+            after_story_line = False
+        if has_label:
+            current["story_lines"] += 1
+            involved = _INVOLVED_LINE_RE.match(stripped)
+            if involved is None:
+                _error("malformed story line")
+                continue
+            keys, unknown = _parse_story_list(involved.group(1), by_id)
+            if unknown:
+                _error(f"invalid story list {unknown}")
+            current["stories"].extend(k for k in keys if k not in current["stories"])
+            after_story_line = True
+
+    if no_finding and raw_findings:
+        errors.append("the report has findings and also states that there are none")
+    findings: list[ReviewFinding] = []
+    for raw in raw_findings:
+        if raw["story_lines"] != 1:
+            errors.append(f"finding {raw['title']!r} has {raw['story_lines']} story lines, not 1")
+        if not raw["stories"]:
+            errors.append(f"finding {raw['title']!r} names no story of this run")
+            continue
+        findings.append(
+            ReviewFinding(
+                severity=raw["severity"],
+                story_key=raw["stories"][0],
+                story_short_id=short_ids[raw["stories"][0]],
+                title=raw["title"],
+                location=raw["location"],
+                body="\n".join(raw["body"]).strip(),
+                batch_id=batch.batch_id,
+                round_num=round_num,
+                involved_keys=tuple(raw["stories"]),
+            )
+        )
+    return findings, bool(raw_findings) or no_finding, errors
 
 
 def parse_integration_report(
@@ -1087,79 +1221,22 @@ def parse_integration_report(
     """Parse the integration pass report, fail-closed.
 
     The verdict table is the one of a batch report. Each finding reopens every
-    story that it names in the heading or in ``Stories envolvidas``. A finding
-    that cannot be tied to a story makes the report invalid (``table_found`` is
-    false), so the caller tries the next provider.
+    story that it names in the heading or in ``Stories envolvidas``. Content of
+    the findings section that does not follow the format of the prompt makes the
+    report invalid (``table_found`` is false), so the caller tries the next
+    provider.
     """
     base = parse_batch_review_report(
         markdown, batch, provider=provider, model=model, round_num=round_num
     )
+    findings, has_content, errors = _parse_integration_findings(markdown, batch, round_num)
+    if not has_content and any(
+        v.verdict != "APPROVED" or v.critical or v.high or v.medium for v in base.verdicts.values()
+    ):
+        errors.append("findings section is missing or empty and the table is not all clean")
     # The batch parser's findings, and its warnings about them, are not used:
     # it drops a heading that it cannot match and knows one story per finding.
-    warnings = [w for w in base.warnings if not w.startswith("finding heading")]
-    invalid = False
-
-    raw_findings: list[dict[str, Any]] = []
-    collecting = False
-    for line in markdown.splitlines():
-        stripped = line.strip()
-        heading = _INTEGRATION_HEADING_RE.match(stripped)
-        if heading:
-            rest = heading.group(2).strip()
-            lead = _LEADING_STORIES_RE.match(rest)
-            ids, rest = lead.groups() if lead else ("", rest)
-            title = _TITLE_LOCATION_RE.match(rest)
-            known, unknown = _named_stories(ids, batch)
-            raw_findings.append(
-                {
-                    "severity": heading.group(1).upper(),
-                    "stories": known,
-                    "unknown": unknown,
-                    "title": (title.group(1) if title else rest).strip(" *"),
-                    "location": (title.group(2) if title else "") or "",
-                    "body": [],
-                }
-            )
-            collecting = True
-            continue
-        if not raw_findings:
-            continue
-        current = raw_findings[-1]
-        if stripped.startswith("## "):
-            collecting = False
-        # Checked even after a "## " line: a story named here must not be lost.
-        involved = _INVOLVED_LINE_RE.match(stripped)
-        if involved:
-            known, unknown = _named_stories(involved.group(1), batch)
-            if not known and not unknown:
-                invalid = True
-                warnings.append(f"finding {current['title']!r} has an empty story list")
-            current["stories"].extend(s for s in known if s not in current["stories"])
-            current["unknown"].extend(unknown)
-        if collecting:
-            current["body"].append(line)
-
-    findings: list[ReviewFinding] = []
-    for raw in raw_findings:
-        if raw["unknown"]:
-            warnings.append(f"finding {raw['title']!r} names unknown stories {raw['unknown']}")
-        if not raw["stories"]:
-            invalid = True
-            warnings.append(f"finding {raw['title']!r} names no story of this run")
-            continue
-        findings.append(
-            ReviewFinding(
-                severity=raw["severity"],
-                story_key=raw["stories"][0].key,
-                story_short_id=raw["stories"][0].short_id,
-                title=raw["title"],
-                location=raw["location"],
-                body="\n".join(raw["body"]).strip(),
-                batch_id=batch.batch_id,
-                round_num=round_num,
-                involved_keys=tuple(s.key for s in raw["stories"]),
-            )
-        )
+    warnings = [w for w in base.warnings if not w.startswith("finding heading")] + errors
 
     verdicts: dict[str, StoryVerdict] = {}
     for key, v in base.verdicts.items():
@@ -1184,7 +1261,7 @@ def parse_integration_report(
         )
 
     return ParsedBatchReport(
-        table_found=base.table_found and not invalid,
+        table_found=base.table_found and not errors,
         verdicts=verdicts,
         findings=tuple(findings),
         missing_keys=base.missing_keys,
@@ -2197,16 +2274,13 @@ def execute_batch_review(
                     repo_path, config.run_base_head
                 )
                 integration.update(ok=not base_error, reason=base_error)
-                integration_stories = (
-                    discover_story_review_inputs(
-                        repo_path,
-                        config.integration_story_keys,
-                        implementation_artifacts_dir=config.implementation_artifacts_dir,
-                        run_base_head=config.run_base_head,
-                        merged_tips=config.merged_tips,
-                    )
-                    if config.integration_story_keys
-                    else stories
+                # Always includes story_keys: no pending story may skip the pass.
+                integration_stories = discover_story_review_inputs(
+                    repo_path,
+                    list(dict.fromkeys([*config.integration_story_keys, *config.story_keys])),
+                    implementation_artifacts_dir=config.implementation_artifacts_dir,
+                    run_base_head=config.run_base_head,
+                    merged_tips=config.merged_tips,
                 )
                 integration_due = not base_error
         integration_batch = (
