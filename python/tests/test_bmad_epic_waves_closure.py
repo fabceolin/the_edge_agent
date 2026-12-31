@@ -493,6 +493,21 @@ def test_story_added_after_the_closure_blocks_the_flip(repo, capsys):
     assert "1-3-late: ausente -> backlog" in capsys.readouterr().out
 
 
+def test_changed_status_asks_for_a_check_without_a_numeric_epic(repo, capsys):
+    commit_file(repo, SPRINT, "development_status:\n  epic-td: in-progress\n  td-1-a: done\n")
+    state = after_verify(
+        repo, f"RETRO_DONE: {RETRO}", epic_nums=["td"], closed_epics=["epic-td"], open_epics={},
+    )
+    edit_status(repo, "td-1-a: done", "td-1-a: review")
+    out = run_node("close_epics", state)
+    assert out["epics_flipped"] == []
+    printed = capsys.readouterr().out
+    assert "td-1-a: done -> review" in printed
+    assert "use arg" not in printed
+    for text in (printed, out["closure_note"]):
+        assert f"confira ou reverta em {SPRINT}" in text
+
+
 @pytest.mark.parametrize("commit", [True, False])
 @pytest.mark.parametrize("old, new, message", [
     ("epic-11: in-progress", "epic-11: done", "epic-11: in-progress -> done"),
@@ -632,6 +647,18 @@ def test_summary_after_a_halt_asks_to_fill_a_redacted_value(capsys):
     assert "[REDACTED]" not in halted_summary(capsys, True)
     out = halted_summary(capsys, True, rerun_command=COMMAND + " --test-command 'T=[REDACTED] x'")
     assert "Preencha o valor" in out
+
+
+@pytest.mark.parametrize("multi", [True, False])
+def test_summary_after_a_review_with_pending_stories_repeats_the_review(capsys, multi):
+    out = halted_summary(capsys, multi, halt_reason="")
+    assert "(status 'review'): 1-2-b" in out and "/out/report.md" in out
+    assert f"\n{COMMAND}\n" in out
+    assert "flippe para 'done'" not in out
+    assert "Não grave 'done' à mão" in out
+    assert "sem interrupção" not in out
+    assert out.index(COMMAND) < out.index("termina sem stories pendentes")
+    assert out.count('"1,11"') == (1 if multi else 0)
 
 
 def test_summary_without_a_halt_is_unchanged(capsys):

@@ -168,10 +168,10 @@ def next_run_arg(epic_keys: Collection[str]) -> str:
 
 
 def halted_review_steps(review: Mapping[str, Any], report_path: str, next_arg: str) -> str:
-    """Return what the user must do after a final review that halted.
+    """Return what the user must do after a final review that halted or left stories pending.
 
-    A halt promotes nothing, so the stories are still in ``review``. Writing ``done``
-    by hand would skip the review that did not finish.
+    Those stories are still in ``review``. Writing ``done`` by hand would skip the
+    verdict that they need.
     """
     report = report_path or "(relatório do batch review)"
     command = str(review.get("rerun_command") or "")
@@ -189,7 +189,8 @@ def halted_review_steps(review: Mapping[str, Any], report_path: str, next_arg: s
         "  Não grave 'done' à mão: isso pula essa verificação e pode fechar o épico com o problema aberto."
     )
     rerun = f'use arg: "{next_arg}" ("all" pula épicos sem story candidata)' if next_arg else "execute o workflow de novo"
-    lines.append(f"  Só depois de um review que termina sem interrupção, {rerun} para fechar o que estiver completo.")
+    ending = "sem interrupção" if review.get("halt_reason") else "sem stories pendentes"
+    lines.append(f"  Só depois de um review que termina {ending}, {rerun} para fechar o que estiver completo.")
     return "\n".join(lines)
 
 

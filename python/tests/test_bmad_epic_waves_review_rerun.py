@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import tempfile
@@ -608,6 +609,7 @@ def test_cli_rejects_a_base_that_differs_from_the_metadata(h: Harness, capsys) -
     assert cli(h, "--base-head", other) == 2
     err = capsys.readouterr().err
     assert h.base in err and other in err
+    assert err.strip().endswith(mod.DELETE_RECORD_ACTION)
     assert h.batches == []
     # Another spelling of the same commit is not a difference.
     assert cli(h, "--base-head", h.base[:9]) == 0
@@ -1007,8 +1009,12 @@ def test_halt_on_a_bad_base_of_the_user_says_so(h: Harness, capsys) -> None:
     reason = summary["halt_reason"]
     assert reason.startswith("integration pass") and reason.endswith(mod.DELETE_RECORD_ACTION)
     assert "--base-head" in reason and side in reason and "not an ancestor" in reason
+    assert f"correct the option and delete {h.out / META}" in reason
     assert reason in capsys.readouterr().err
     assert summary["promoted_done"] == []
+    # The correct option alone is not enough: the record holds the bad base.
+    assert cli(h, "--base-head", h.base, stories=f"{A},{B}") == 2
+    assert mod.DELETE_RECORD_ACTION in capsys.readouterr().err
     (h.out / META).unlink()
     h.integration = _pass_over(A, B, C)
     assert h.run()["promoted_done"] == [A, B, C]
@@ -1053,6 +1059,17 @@ def test_inheritance_is_reported_once(h: Harness, capsys) -> None:
         assert len(lines) == 1
         assert str(paths[1].parent) in lines[0] and h.base[:12] in lines[0]
         assert "epic-3" not in lines[0]
+
+
+def test_report_with_the_pass_off_has_no_inherited_line(h: Harness) -> None:
+    record(h, "epic-1", h.base, story_keys=[A, B], integration_pending=True)
+    summary = h.run(story_keys=[A], integration_pass=False)
+    text = Path(summary["report_path"]).read_text(encoding="utf-8")
+    assert "não executado" in text and "herdad" not in text
+
+
+def test_delete_action_says_that_the_pass_can_be_skipped() -> None:
+    assert "promoted without the integration pass" in mod.DELETE_RECORD_ACTION
 
 
 def test_run_without_inheritance_does_not_report_one(h: Harness) -> None:
@@ -1304,6 +1321,28 @@ def test_dry_run_plans_the_default_directory_and_does_not_create_it(h: Harness) 
     expected = mod.default_review_output_dir(h.repo, "epic-111", result["run_base_head"])
     assert Path(result["batch_review_output_dir"]) == expected
     assert not (h.repo / ".git/tea-epic-waves").exists()
+
+
+def test_dry_run_changes_no_file_of_a_real_run(h: Harness, tmp_path: Path, monkeypatch) -> None:
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(temp))
+    state = _dry_run_state(h.repo)
+
+    def files() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for root in (temp, h.repo) for p in root.rglob("*") if p.is_file()}
+
+    real = run_node("bmad-epic-waves", "build_waves", {**state, "dry_run": False})
+    before = files()
+    assert Path(real["dot_path"]) in before
+    planned = run_node("bmad-epic-waves", "build_waves", state)
+    after = files()
+    assert {p: after.get(p) for p in before} == before
+    # The dry DOT points to the payloads of the dry run.
+    dot = Path(planned["dot_path"]).read_text(encoding="utf-8")
+    payloads = [Path(p) for p in re.findall(r"--input @(\S+)", dot)]
+    assert payloads and not set(payloads) & set(before)
+    assert all(json.loads(after[p])["in_worktree"] is False for p in payloads)
 
 
 def test_explicit_output_dir_wins_in_the_workflow(h: Harness) -> None:

@@ -1609,7 +1609,9 @@ nodes:
       # IDs seguros no DOT (keys têm hífen): s<idx>; label = key (mostra no tmux/output)
       id_of = {k: f"s{i}" for i, k in enumerate(keys)}
       dot_dir = os.path.join(tempfile.gettempdir(), "tea-epic-waves")
-      payload_dir = os.path.join(dot_dir, f"payloads-{epic_key}")
+      # Nomes próprios no plano a seco: uma execução real dos mesmos épicos lê estes arquivos.
+      run_name = f"{epic_key}-dry" if dry else epic_key
+      payload_dir = os.path.join(dot_dir, f"payloads-{run_name}")
       os.makedirs(payload_dir, exist_ok=True)
       dot_payloads = {}
       lines = ['digraph epic_waves {', '  rankdir=TB;', '  node [shape=box];',
@@ -1697,7 +1699,7 @@ nodes:
       dot_content = "\n".join(lines)
       dot_dir = os.path.join(tempfile.gettempdir(), "tea-epic-waves")
       os.makedirs(dot_dir, exist_ok=True)
-      dot_path = os.path.join(dot_dir, f"{epic_key}.dot")
+      dot_path = os.path.join(dot_dir, f"{run_name}.dot")
       with open(dot_path, "w") as f:
           f.write(dot_content)
       print(f"DOT gerado: {dot_path} ({len(keys)} nós, {sum(len(v) for v in deps.values())} arestas)")
@@ -2795,7 +2797,9 @@ nodes:
 
       def _refuse(reason, first=""):
           arg = next_run_arg([*closed, *(state.get("open_epics") or {})])
-          hint = f'. {first}Na próxima execução, use arg: "{arg}" ("all" pula épicos sem story candidata)' if arg else ""
+          hint = f". {first}" if first else ""
+          if arg:
+              hint += f'{" " if first else ". "}Na próxima execução, use arg: "{arg}" ("all" pula épicos sem story candidata)'
           print(f"close_epics: nenhum épico fechado: {reason}{hint}")
           return {"epics_flipped": [], "closure_note": reason + hint}
 
@@ -2804,7 +2808,7 @@ nodes:
       if problems:
           return _refuse(
               "status alterado ou ilegível desde o cálculo: " + "; ".join(problems),
-              first=f"Antes, confira ou reverta em {ss_rel} o que está listado. ")
+              first=f"Antes, confira ou reverta em {ss_rel} o que está listado.")
       document, reason = resolve_retro_document(
           repo, text, sprint_status_rel=ss_rel, artifacts_dir=state.get("implementation_artifacts_dir") or "")
       if not document:
@@ -2879,21 +2883,16 @@ nodes:
           if state.get("batch_review_report_path"):
               print(f"  Relatório consolidado: {state['batch_review_report_path']}")
       pending_review = state.get("marked_review", []) or []
-      if br.get("ran") and br.get("halt_reason"):
+      if br.get("ran") and (br.get("halt_reason") or pending_review):
           if pending_review:
               print(f"Pendentes após batch review (status 'review'): {', '.join(pending_review)}")
           print(halted_review_steps(br, state.get("batch_review_report_path") or "", arg))
       elif pending_review:
-          if br.get("ran"):
-              print(f"Pendentes após batch review (status 'review'): {', '.join(pending_review)}")
-              print(f"  Veja os achados em {state.get('batch_review_report_path') or '(relatório do batch review)'}. "
-                    "Resolva e flippe para 'done' — só então o épico fecha e a retrospective roda.")
-          else:
-              print(f"Pendentes do SEU review ({state.get('review_handoff','manual')}, "
-                    f"{state.get('review_cycles', state.get('max_review_cycles', 3))} ciclo(s) automáticos): "
-                    f"{', '.join(pending_review)}")
-              print("  Integradas no branch alvo e marcadas 'review' no sprint-status. "
-                    "Feche o review na mão e flippe para 'done' — só então o épico fecha e a retrospective roda.")
+          print(f"Pendentes do SEU review ({state.get('review_handoff','manual')}, "
+                f"{state.get('review_cycles', state.get('max_review_cycles', 3))} ciclo(s) automáticos): "
+                f"{', '.join(pending_review)}")
+          print("  Integradas no branch alvo e marcadas 'review' no sprint-status. "
+                "Feche o review na mão e flippe para 'done' — só então o épico fecha e a retrospective roda.")
           if next_run:
               print(next_run)
       blocked = state.get("blocked_stories", []) or []

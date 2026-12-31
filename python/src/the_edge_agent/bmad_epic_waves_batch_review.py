@@ -89,8 +89,8 @@ INTEGRATION_BATCH_ID = "INTEGRATION"
 RUN_METADATA_NAME = "batch-review-run.json"
 # Ends every halt on a record: no option skips one.
 DELETE_RECORD_ACTION = (
-    f"If a run named here is obsolete, delete its {RUN_METADATA_NAME} file and repeat the review; "
-    "its open findings are lost."
+    f"If a run named here is obsolete, delete its {RUN_METADATA_NAME} file and repeat the review. "
+    "Its open findings are lost, and its stories can then be promoted without the integration pass."
 )
 
 # Replaces a secret in the printed rerun command. The CLI refuses it.
@@ -2518,7 +2518,9 @@ def execute_batch_review(
     if pass_base or not inherited:
         own_source = str(metadata_path)
         if not previous or not previous["integration_base"]:
-            own_source = f"--base-head of this run (correct it; {metadata_path} now records it)"
+            # An empty base in the record accepts any --base-head. A bad one refuses the correct one.
+            action = f"correct the option and delete {metadata_path}, which records it"
+            own_source = f"--base-head of this run ({action if pass_base else 'pass the option'})"
         pass_bases.insert(0, (own_source, pass_base))
     oldest_base, base_error = _resolve_integration_base(repo_path, pass_bases)
     if inherited:
@@ -3003,7 +3005,11 @@ def execute_batch_review(
         "open_findings": open_findings,
         "integration": integration,
         "integration_base": metadata["integration_base"],
-        "integration_inherited": [] if base_error else [str(run_dir) for run_dir, _ in inherited],
+        "integration_inherited": (
+            [str(run_dir) for run_dir, _ in inherited]
+            if config.integration_pass and not base_error
+            else []
+        ),
         "integration_findings": [asdict(f) for f in integration_findings],
         "suite_green": suite_green,
         "suite_status": suite_status,
@@ -3153,7 +3159,10 @@ def _resolve_cli_run(
     metadata = load_run_metadata(path)
     recorded = metadata["base_head"] if metadata else ""
     if base and recorded and base != recorded:
-        raise ValueError(f"--base-head {base} differs from the base {recorded} in {path}")
+        raise ValueError(
+            f"--base-head {base} differs from the base {recorded} in {path}. "
+            f"Correct or omit the option. {DELETE_RECORD_ACTION}"
+        )
     return base or recorded, str(out_dir), metadata
 
 
