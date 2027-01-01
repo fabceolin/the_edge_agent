@@ -1471,7 +1471,8 @@ def build_review_command(spec: ProviderSpec, codex_out_path: Path | None = None)
             "--model",
             spec.model,
             "--output-format",
-            "text",
+            "stream-json",
+            "--verbose",
             "--no-session-persistence",
             "--disallowedTools",
             "Edit",
@@ -1553,7 +1554,8 @@ def build_fix_command(
             "--model",
             m,
             "--output-format",
-            "text",
+            "stream-json",
+            "--verbose",
             "--no-session-persistence",
             "--dangerously-skip-permissions",
         ]
@@ -1762,6 +1764,35 @@ def _run_cli_with_process_group(
     return proc.returncode, "".join(stdout_chunks).strip(), "".join(stderr_chunks)
 
 
+def _run_provider_cli(
+    cmd: Sequence[str], *, prompt: str, cwd: Path, timeout: float, idle_timeout: float
+) -> tuple[int, str, str]:
+    """Run a provider CLI and return its final text.
+
+    ``claude -p`` with text output prints nothing until it ends, so ``idle_timeout``
+    kills a healthy agent. With ``stream-json`` each event is activity, and the last
+    ``result`` event holds the text that the caller parses.
+    """
+    rc, stdout, stderr = _run_cli_with_process_group(
+        cmd, prompt=prompt, cwd=cwd, timeout=timeout, idle_timeout=idle_timeout
+    )
+    if "stream-json" not in cmd:
+        return rc, stdout, stderr
+
+    from the_edge_agent.actions.llm_actions import _claude_stream_outcome
+
+    result, error = _claude_stream_outcome(stdout)
+    if result is None or error:
+        return rc or 1, "", f"{stderr}\n{error}".strip()
+    return rc, str(result.get("result") or "").strip(), stderr
+
+
+def _timeout_detail(exc: subprocess.TimeoutExpired) -> str:
+    """Name the limit that ended the process: the total one or the silence one."""
+    silent = "idle-timed out" in str(exc.stderr or "")
+    return f"{exc.timeout:g}s" + (" with no output" if silent else "")
+
+
 def default_review_runner(
     spec: ProviderSpec,
     prompt: str,
@@ -1776,7 +1807,7 @@ def default_review_runner(
         if tmp_out.exists():
             tmp_out.unlink()
     cmd = build_review_command(spec, codex_out_path=tmp_out)
-    rc, stdout, stderr = _run_cli_with_process_group(
+    rc, stdout, stderr = _run_provider_cli(
         cmd,
         prompt=prompt,
         cwd=repo_path,
@@ -1797,7 +1828,7 @@ def default_fix_runner(
     command: str = "",
 ) -> tuple[int, str, str]:
     cmd = build_fix_command(harness, model, command=command)
-    return _run_cli_with_process_group(
+    return _run_provider_cli(
         cmd,
         prompt=prompt,
         cwd=repo_path,
@@ -2049,10 +2080,10 @@ def run_review_round(
                     f"unread={list(parsed.unread_findings)} "
                     f"warnings={list(parsed.warnings)}]"
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 last_rc = 124
                 err_logs.append(
-                    f"[provider={spec.label()} attempt={attempt} TIMEOUT {spec.timeout}s]"
+                    f"[provider={spec.label()} attempt={attempt} TIMEOUT {_timeout_detail(exc)}]"
                 )
             except Exception as exc:  # noqa: BLE001 - provider errors trigger fallback
                 last_rc = -1
@@ -3139,8 +3170,8 @@ def execute_batch_review(
                     config.fix_timeout,
                     command=fix_spec.command,
                 )
-        except subprocess.TimeoutExpired:
-            halt_reason = f"fix agent timed out after {config.fix_timeout}s in round {round_num}"
+        except subprocess.TimeoutExpired as exc:
+            halt_reason = f"fix agent timed out after {_timeout_detail(exc)} in round {round_num}"
             print(f"batch_review: FAIL-CLOSED — {halt_reason}", flush=True)
             break
 

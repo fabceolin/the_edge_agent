@@ -345,7 +345,18 @@ O cabeçalho do YAML lista todas as entradas. Esta tabela cobre o review e o age
 | `batch_review_output_dir` | veja a seção 4 | Diretório do review. |
 | `batch_review_timeout` | `1800` | Segundos por lote. |
 | `batch_review_fix_timeout` | `3600` | Segundos para a correção. |
+| `dev_timeout` | `7200` | Segundos para o agente de desenvolvimento de cada story. |
+| `dev_idle_timeout` | `1800` | Segundos sem saída até encerrar esse agente. |
+| `suite_timeout` | `1800` | Segundos para a suíte completa, no batch review e no fim do épico. |
 | `batch_review_extra_rules` | vazio | Regras do repositório para os prompts de review e correção. |
+
+### Limites de tempo e agentes `claude`
+
+- `dev_idle_timeout` conta o tempo sem nenhum evento. Um comando longo e sem saída não gera evento. Use um valor maior que o comando mais longo que o agente roda, como a suíte.
+- `dev_timeout` e `dev_idle_timeout` valem só para o agente de desenvolvimento. Os outros agentes da story têm limites fixos no YAML.
+- Com um `dev_timeout` acima de 7200, o limite de cada nó do DOT cresce na mesma medida. O `dot_timeout` da execução inteira não muda.
+- O workflow chama o `claude` com `--output-format stream-json --verbose`. Um wrapper informado em `*_harness_command` precisa repassar esses argumentos e a saída. Sem o evento final `result`, o agente conta como falha.
+- Se a story termina com arquivos sem commit, o workflow devolve a story ao agente de finalização uma única vez, com a lista dos arquivos.
 
 ### Rotas de modelo por story
 

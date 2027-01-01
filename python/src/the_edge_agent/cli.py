@@ -1227,7 +1227,7 @@ def run(
 
             # Create tmux session
             subprocess.run(
-                f"tmux has-session -t {dot_session} 2>/dev/null || tmux new-session -d -s {dot_session}",
+                f"tmux has-session -t ={dot_session} 2>/dev/null || tmux new-session -d -s {dot_session}",
                 shell=True,
                 executable="/bin/bash",
             )
@@ -1292,8 +1292,10 @@ def run(
                 window_name = f"{window_name}_{phase_idx}_{window_idx}"
                 typer.echo(f"  Starting: {label}", err=True)
 
+                # "=name:" is an exact session target. A bare name can also match
+                # a window of the same name in the session of the caller.
                 subprocess.run(
-                    f"tmux new-window -t {dot_session} -n {window_name}",
+                    f"tmux new-window -t ={dot_session}: -n {window_name}",
                     shell=True,
                     executable="/bin/bash",
                 )
@@ -1305,7 +1307,7 @@ def run(
                         "tmux",
                         "send-keys",
                         "-t",
-                        f"{dot_session}:{window_name}",
+                        f"={dot_session}:={window_name}",
                         f"{cmd}; echo $? > {exit_code_file}; exit",
                         "Enter",
                     ],
@@ -1330,7 +1332,7 @@ def run(
                     exit_code_file,
                 ) in active_windows.items():
                     result = subprocess.run(
-                        f"tmux list-windows -t {dot_session} -F '#{{window_name}}' 2>/dev/null "
+                        f"tmux list-windows -t ={dot_session} -F '#{{window_name}}' 2>/dev/null "
                         f"| grep -Fxq -- '{window_name}'",
                         shell=True,
                         executable="/bin/bash",
@@ -1414,7 +1416,7 @@ def run(
                         errors.append({"node": label, "error": "Timeout"})
                         finished.append((node_id, False))
                         subprocess.run(
-                            f"tmux kill-window -t {dot_session}:={window_name}",
+                            f"tmux kill-window -t ={dot_session}:={window_name}",
                             shell=True,
                             executable="/bin/bash",
                         )

@@ -112,6 +112,10 @@ description: |
       a base mais antiga, todas as stories e os achados abertos.
     batch_review_timeout (int, default 1800): timeout (s) por lote de review.
     batch_review_fix_timeout (int, default 3600): timeout (s) do agente de fix consolidado.
+    dev_timeout (int, default 7200): timeout (s) do agente de desenvolvimento de cada story.
+    dev_idle_timeout (int, default 1800): segundos sem saída até encerrar esse agente.
+    suite_timeout (int, default 1800): timeout (s) da suíte completa (`test_command`) no batch
+      review e no verify_epic.
     batch_review_extra_rules (str, opcional): regras extras de segurança/revisão do repo
       injetadas nos prompts de review e fix em lote.
     review_handoff (str, "block"|"manual"; default: manual quando max_review_cycles<=1,
@@ -219,6 +223,9 @@ state_schema:
   batch_review_output_dir: str
   batch_review_timeout: int
   batch_review_fix_timeout: int
+  dev_timeout: int
+  dev_idle_timeout: int
+  suite_timeout: int
   batch_review_extra_rules: str
   batch_review_result: dict
   batch_review_report_path: str
@@ -379,6 +386,9 @@ settings:
         - "high"
         - "--autocompact"
         - "1M"
+        - "--output-format"
+        - "stream-json"
+        - "--verbose"
       stdin_mode: pipe
       verbose: true
       timeout: 7200
@@ -915,6 +925,17 @@ nodes:
     run: |
       import os, re, json
 
+      # Um limite inválido para aqui, antes dos worktrees e dos agentes de desenvolvimento.
+      limits = {}
+      for _name, _default in (("dev_timeout", 7200), ("dev_idle_timeout", 1800), ("suite_timeout", 1800)):
+          _raw = state.get(_name) or _default
+          try:
+              limits[_name] = int(_raw)
+          except (TypeError, ValueError):
+              limits[_name] = 0
+          if limits[_name] <= 0:
+              raise ValueError(f"{_name} inválido: {_raw!r} (esperado inteiro > 0, em segundos)")
+
       candidates = state.get("candidates", [])
       stories = state.get("stories", [])
       epic_num = state.get("epic_num", "")
@@ -1362,10 +1383,17 @@ nodes:
       _tea_home = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(tea_bin))))
       _default_subgraph = os.path.join(_tea_home, "examples", "workflows", "bmad-story-cycle.yaml")
       if not os.path.isfile(_default_subgraph):
-          _default_subgraph = "/home/ubuntu/src/the_edge_agent/examples/workflows/bmad-story-cycle.yaml"
+          # Venv fora do checkout: usa o ciclo do mesmo código que está rodando. Um caminho fixo
+          # misturaria duas versões sem aviso.
+          import the_edge_agent as _tea_pkg
+          _tea_home = os.path.realpath(os.path.join(os.path.dirname(_tea_pkg.__file__), "..", "..", ".."))
+          _default_subgraph = os.path.join(_tea_home, "examples", "workflows", "bmad-story-cycle.yaml")
       subgraph_path = state.get("subgraph_path") or _default_subgraph
       if not os.path.isabs(subgraph_path):
           subgraph_path = os.path.join(_tea_home, subgraph_path)
+      if not os.path.isfile(subgraph_path):
+          raise FileNotFoundError(f"ciclo da story não encontrado: {subgraph_path}; informe subgraph_path")
+      print(f"Ciclo da story: {subgraph_path}")
       skills_dir = state.get("skills_dir")
       if not skills_dir:
           for _rel in (".claude/skills", ".agent/skills", ".agents/skills"):
@@ -1608,6 +1636,8 @@ nodes:
           "review_harness_command": review_harness_command,
           "test_command": "" if defer_tests else state.get("test_command", ""),
           "defer_tests": defer_tests,
+          "dev_timeout": limits["dev_timeout"],
+          "dev_idle_timeout": limits["dev_idle_timeout"],
           "target_branch": target_branch,
           "create_if_missing": False,  # PREP já criou tudo
           "max_review_cycles": review_cycles,
@@ -1827,6 +1857,10 @@ nodes:
              "--dot-exec", tea_bin,
              "--dot-max-parallel", str(max_parallel),
              "--dot-session", session_name]
+      # O dev roda até duas vezes. Um dev_timeout maior alarga o limite do nó (54000 s) na mesma medida.
+      extra = 2 * (int(state.get("dev_timeout") or 7200) - 7200)
+      if extra > 0:
+          cmd += ["--dot-node-timeout", str(54000 + extra)]
       # build_waves já normalizou o valor: entrada ausente = ligado, None = desligado.
       # Aqui, só False desliga a fila.
       if state.get("integrate_in_flight") is False:
@@ -1851,7 +1885,7 @@ nodes:
       except subprocess.TimeoutExpired:
           # O --from-dot não propaga SIGTERM pros nós em tmux → story-cycles órfãos.
           # Matar a session limpa os nós pendentes antes de reportar o timeout.
-          subprocess.run(["tmux", "kill-session", "-t", session_name],
+          subprocess.run(["tmux", "kill-session", "-t", f"={session_name}"],
                          capture_output=True)
           print(f"run_waves: TIMEOUT após {dot_timeout}s — session tmux '{session_name}' morta.")
           return {"run_waves_results": {"rc": -1, "stdout": "", "stderr": f"timeout after {dot_timeout}s",
@@ -2036,11 +2070,14 @@ nodes:
              "--dot-exec", state.get("tea_bin"),
              "--dot-max-parallel", str(int(state.get("dot_max_parallel", 4))),
              "--dot-session", session]
+      extra = 2 * (int(state.get("dev_timeout") or 7200) - 7200)
+      if extra > 0:
+          cmd += ["--dot-node-timeout", str(54000 + extra)]
       try:
           proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True,
                                 timeout=int(state.get("dot_timeout", 86400)))
       except subprocess.TimeoutExpired:
-          subprocess.run(["tmux","kill-session","-t",session], capture_output=True)
+          subprocess.run(["tmux","kill-session","-t",f"={session}"], capture_output=True)
           print("escalate_failed: TIMEOUT — session tmux morta.")
           return {"escalations": plan, "story_routes": routes}
       combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -2670,6 +2707,7 @@ nodes:
           auto_fix=auto_fix,
           defer_tests=parse_flag(state.get("defer_tests"), False, "defer_tests"),
           test_command=state.get("test_command", ""),
+          test_timeout=int(state.get("suite_timeout") or 1800),
           communication_language=state.get("communication_language", "Português"),
           extra_rules=str(state.get("batch_review_extra_rules") or ""),
           promote_approved=True,
@@ -2753,7 +2791,7 @@ nodes:
               # no meio da execução tornaria este verde a medição de outra árvore.
               before_suite = subprocess.run(["git","rev-parse","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
               try:
-                  r = subprocess.run(tc, shell=True, cwd=repo, capture_output=True, text=True, timeout=1800)
+                  r = subprocess.run(tc, shell=True, cwd=repo, capture_output=True, text=True, timeout=int(state.get("suite_timeout") or 1800))
                   suite_green = r.returncode == 0
                   if not suite_green:
                       print(f"Suíte NÃO verde:\n{r.stdout[-800:]}\n{r.stderr[-800:]}")
