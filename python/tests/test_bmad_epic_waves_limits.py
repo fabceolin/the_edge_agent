@@ -11,6 +11,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
+from the_edge_agent import bmad_epic_waves_batch_review as batch_review
 from the_edge_agent.cli import app
 from test_bmad_epic_waves_safety_nets import git, init_repo, run_node
 
@@ -187,3 +188,68 @@ def test_a_venv_outside_the_checkout_uses_the_cycle_of_its_own_code(tmp_path, ca
     })
     assert str(CYCLE.resolve()) in Path(out["dot_path"]).read_text()
     assert f"Ciclo da story: {CYCLE.resolve()}" in capsys.readouterr().out
+
+
+# --- batch review: the reviewer and the fix agent are also claude -p processes ---
+
+
+def fake_provider(tmp_path, body):
+    fake = tmp_path / "claude"
+    fake.write_text("#!/usr/bin/env python3\nimport json, sys, time\nsys.stdin.read()\n" + body)
+    fake.chmod(0o755)
+    return str(fake)
+
+
+@pytest.mark.parametrize("kind", ["review", "fix"])
+def test_batch_review_claude_commands_stream_events(kind):
+    spec = batch_review.ProviderSpec("claude", "claude-opus-5", effort="high")
+    cmd = (
+        batch_review.build_review_command(spec)
+        if kind == "review"
+        else batch_review.build_fix_command("claude", "claude-opus-5")
+    )
+    at = cmd.index("--output-format")
+    assert cmd[at + 1] == "stream-json" and "--verbose" in cmd
+
+
+def test_batch_review_keeps_a_working_claude_alive_and_returns_its_final_text(tmp_path):
+    exe = fake_provider(
+        tmp_path,
+        """for _ in range(8):
+    time.sleep(0.3)
+    print(json.dumps({"type": "assistant", "message": {"content": []}}), flush=True)
+print(json.dumps({"type": "result", "is_error": False, "result": "| table |"}))
+""",
+    )
+    cmd = [exe, "--output-format", "stream-json"]
+    got = batch_review._run_provider_cli(
+        cmd, prompt="p", cwd=tmp_path, timeout=30, idle_timeout=1.5
+    )
+    assert got == (0, "| table |", "")
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ({"type": "assistant"}, "no result event"),
+        ({"type": "result", "is_error": True, "result": "API Error"}, "API Error"),
+    ],
+)
+def test_batch_review_stream_without_a_good_result_fails_closed(tmp_path, line, expected):
+    exe = fake_provider(tmp_path, f"print({json.dumps(line)!r})\n")
+    rc, stdout, stderr = batch_review._run_provider_cli(
+        [exe, "stream-json"], prompt="p", cwd=tmp_path, timeout=30, idle_timeout=30
+    )
+    assert rc != 0 and stdout == "" and expected in stderr
+
+
+@pytest.mark.parametrize(
+    "timeout, idle, expected", [(30, 0.5, "0.5s with no output"), (0.5, 30, "0.5s")]
+)
+def test_batch_review_timeout_names_the_limit_that_fired(tmp_path, timeout, idle, expected):
+    exe = fake_provider(tmp_path, "time.sleep(60)\n")
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        batch_review._run_provider_cli(
+            [exe], prompt="p", cwd=tmp_path, timeout=timeout, idle_timeout=idle
+        )
+    assert batch_review._timeout_detail(caught.value) == expected
