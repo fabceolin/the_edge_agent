@@ -165,6 +165,54 @@ def _commit_status(repo: str, sprint_status_rel: str, key: str, status: str = "d
 # --------------------------------------------------------------------------
 
 
+def _registered_worktrees(repo: str) -> dict[str, str]:
+    """Return ``{real path: branch}`` of the worktrees; the branch is "" when detached."""
+    found: dict[str, str] = {}
+    current = ""
+    for line in _git(repo, "worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            current = os.path.realpath(line.split(" ", 1)[1])
+            found[current] = ""
+        elif line.startswith("branch refs/heads/") and current:
+            found[current] = line.removeprefix("branch refs/heads/")
+    return found
+
+
+def worktree_refusal(repo: str, path: str) -> str:
+    """Return why ``path`` must not be deleted, or "" when nothing in it can be lost.
+
+    A story that died before its first commit leaves its only copy of the work here,
+    uncommitted. Ignored files do not count. The workflow itself writes no file in a
+    story worktree, so every listed file belongs to an agent or to the user.
+    """
+    if not os.path.lexists(path):
+        return ""
+    by_hand = f"remove it by hand (git worktree remove --force {path})"
+    if os.path.realpath(path) not in _registered_worktrees(repo):
+        if os.path.isdir(path) and not os.listdir(path):
+            return ""  # `git worktree add` accepts an empty directory
+        return (
+            f"{path} exists but is not a worktree of this repository; it was not deleted. "
+            "Move it or delete it by hand, then run again"
+        )
+    top = _git(path, "rev-parse", "--show-toplevel")
+    status = _git(path, "status", "--porcelain", "--untracked-files=normal")
+    if status.returncode != 0 or os.path.realpath(top.stdout.strip()) != os.path.realpath(path):
+        reason = (status.stderr or top.stderr).strip() or "its .git file is missing"
+        return f"git status failed in the worktree {path}, so it was not deleted: {reason}. Repair it, or {by_hand}, then run again"
+    if status.stdout.strip():
+        return (
+            f"the worktree {path} has uncommitted files, so it was not deleted. "
+            f"Commit the files in that worktree, or {by_hand}, then run again:\n{status.stdout.rstrip()[:2000]}"
+        )
+    if not is_ancestor(repo, _out(path, "rev-parse", "HEAD")):
+        return (
+            f"the worktree {path} is on a commit that the target branch does not have, so it was not deleted. "
+            f"Keep that commit in a branch, or {by_hand}, then run again"
+        )
+    return ""
+
+
 def prepare_worktree(
     repo: str,
     key: str,
@@ -198,7 +246,8 @@ def prepare_worktree(
             elif line == f"branch refs/heads/{branch}" and current_path:
                 registered_path = current_path
                 break
-        if registered_path and os.path.realpath(registered_path) == os.path.realpath(path):
+        lost = bool(registered_path) and not os.path.exists(registered_path)
+        if registered_path and not lost and os.path.realpath(registered_path) == os.path.realpath(path):
             dirty = _out(path, "status", "--porcelain")
             if dirty:
                 receipt.update(
@@ -210,15 +259,36 @@ def prepare_worktree(
                 receipt.update(status="resumed", tip=tip, reused=True, base=_out(repo, "rev-parse", target), notes="preserved story worktree reused")
             write_receipt(receipts_dir, receipt)
             return receipt
-        if registered_path:
+        if registered_path and not lost:
             receipt.update(status="branch_not_integrated", tip=tip, notes=f"{branch}@{tip[:8]} is checked out at another worktree: {registered_path}")
         else:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            add = _git(repo, "worktree", "add", path, branch)
+            # --force: git still has the record of a directory that somebody deleted.
+            add = _git(repo, "worktree", "add", *(["--force"] if lost else []), path, branch)
             if add.returncode == 0:
                 receipt.update(status="resumed", tip=tip, reused=True, base=_out(repo, "rev-parse", target), notes="preserved branch reattached to worktree")
             else:
                 receipt.update(status="branch_not_integrated", tip=tip, notes=f"{branch}@{tip[:8]} could not be reattached: {add.stderr.strip()}")
+        write_receipt(receipts_dir, receipt)
+        return receipt
+
+    # The branch has no commit of its own, but the worktree can still hold the only
+    # copy of the work of a story that died before its first commit.
+    refusal = worktree_refusal(repo, path)
+    if refusal:
+        receipt.update(status="worktree_not_reusable", notes=refusal)
+        write_receipt(receipts_dir, receipt)
+        return receipt
+    elsewhere = [
+        p for p, b in _registered_worktrees(repo).items()
+        if b == branch and p != os.path.realpath(path) and os.path.exists(p)
+    ]
+    if elsewhere:
+        receipt.update(
+            status="worktree_not_reusable",
+            notes=f"{branch} is checked out at another worktree: {elsewhere[0]}. "
+            "Check its uncommitted files, remove that worktree by hand, then run again",
+        )
         write_receipt(receipts_dir, receipt)
         return receipt
 

@@ -67,6 +67,9 @@ from the_edge_agent.cache import (  # noqa: E402
 # Implementation identifier
 IMPLEMENTATION = "python"
 
+# Seconds between checks of the active tmux windows in --from-dot mode
+DOT_POLL_INTERVAL = 5
+
 
 # =============================================================================
 # TEA-CLI-001: Remote file URL resolution with caching
@@ -172,6 +175,13 @@ class OutputFormat(str, Enum):
     text = "text"
     json = "json"
     dot = "dot"
+
+
+class DotSchedule(str, Enum):
+    """When --from-dot mode starts a node."""
+
+    waves = "waves"
+    ready = "ready"
 
 
 def parse_input(value: Optional[str]) -> Dict[str, Any]:
@@ -830,6 +840,13 @@ def run(
         "--dot-max-parallel",
         help="Maximum parallel tmux windows for --from-dot mode (default: 3)",
     ),
+    dot_schedule: DotSchedule = typer.Option(
+        DotSchedule.waves,
+        "--dot-schedule",
+        help="When to start DOT nodes. 'waves': wait for each phase and each batch "
+        "to finish. 'ready': start a node as soon as its dependencies finish and "
+        "a slot is free.",
+    ),
     dot_node_timeout: float = typer.Option(
         54000.0,
         "--dot-node-timeout",
@@ -866,6 +883,7 @@ def run(
         True,
         "--dot-stop-on-failure/--no-dot-stop-on-failure",
         help="Stop DOT execution after current phase if any node fails (default: True). "
+        "With --dot-schedule ready, start no new node after the first failure. "
         "The no-stop form is legacy continuation without dependency pruning.",
     ),
     dot_dependency_safe_continue: bool = typer.Option(
@@ -1194,6 +1212,12 @@ def run(
                         else:
                             typer.echo(f"  - {label}", err=True)
 
+            if dot_schedule is DotSchedule.ready:
+                typer.echo(
+                    "\nSchedule: ready (phases show dependency depth, not start order)",
+                    err=True,
+                )
+
             typer.echo(f"\nTmux session: {dot_session}", err=True)
             typer.echo(f"Attach with: tmux attach -t {dot_session}", err=True)
 
@@ -1203,7 +1227,7 @@ def run(
 
             # Create tmux session
             subprocess.run(
-                f"tmux has-session -t {dot_session} 2>/dev/null || tmux new-session -d -s {dot_session}",
+                f"tmux has-session -t ={dot_session} 2>/dev/null || tmux new-session -d -s {dot_session}",
                 shell=True,
                 executable="/bin/bash",
             )
@@ -1212,7 +1236,6 @@ def run(
             start_time = time.time()
             results = []
             errors = []
-            poll_interval = 5
             timeout_secs = dot_node_timeout
             if dot_dependency_safe_continue:
                 dot_stop_on_failure = False
@@ -1230,261 +1253,337 @@ def run(
             node_outcomes: Dict[str, str] = {}
             dependency_blocked = []
 
-            for phase_idx, level in enumerate(levels, 1):
-                # TEA-CLI-009: Skip entire waves before start_wave (AC-2)
-                if phase_idx < start_wave:
-                    typer.echo(
-                        f"\n>>> Phase {phase_idx}/{len(levels)}: {len(level)} node(s) [SKIPPED]",
-                        err=True,
-                    )
-                    skipped_count += len(level)
-                    for node_id in level:
-                        node_outcomes[node_id] = "resume-skipped"
-                    continue
+            active_windows: Dict[str, Tuple[str, str, float, str]] = {}
 
-                phase_size = len(level)
-                typer.echo(
-                    f"\n>>> Phase {phase_idx}/{len(levels)}: {phase_size} node(s)...",
-                    err=True,
-                )
-                active_windows = {}
+            def launch_node(node_id: str, phase_idx: int, window_idx: int) -> bool:
+                """Start a node in its own window; False if it has no command."""
+                node = parsed.nodes.get(node_id)
+                label = node.label if node else node_id
 
-                for batch_start in range(0, phase_size, dot_max_parallel):
-                    batch = level[batch_start : batch_start + dot_max_parallel]
-
-                    for node_id in batch:
-                        node = parsed.nodes.get(node_id)
-                        label = node.label if node else node_id
-
-                        # TEA-CLI-009: Skip steps before start_step in starting wave only (AC-8, AC-12)
-                        step_idx = level.index(node_id) + 1  # 1-based step index
-                        if phase_idx == start_wave and step_idx < start_step:
-                            typer.echo(f"  Skipping step {step_idx}: {label}", err=True)
-                            skipped_count += 1
-                            node_outcomes[node_id] = "resume-skipped"
-                            continue
-
-                        blockers = (
-                            failed_dot_predecessors(
-                                node_id, predecessors, node_outcomes
-                            )
-                            if dot_dependency_safe_continue
-                            else []
+                # Determine command: workflow mode or command mode
+                if resolved_dot_workflow:
+                    # Workflow mode: run workflow with node label as input
+                    # TEA-CLI-001: Pass URL directly to subprocess (tea run supports URLs)
+                    input_data = {"arg": label, **extra_input}
+                    input_json = json.dumps(input_data)
+                    cmd = f"{dot_exec} run {resolved_dot_workflow} --input '{input_json}'"
+                else:
+                    # Command mode: use node's command attribute
+                    cmd = node.command if node else None
+                    if not cmd:
+                        cmd = analyzed.node_commands.get(label)
+                    if not cmd:
+                        typer.echo(
+                            f"  ✗ Failed: {label} (No command)", err=True
                         )
-                        if blockers:
-                            blocker_labels = [
-                                (parsed.nodes.get(item).label if parsed.nodes.get(item) else item)
-                                for item in blockers
-                            ]
-                            typer.echo(
-                                f"  Dependency-blocked: {label} [id={node_id}] "
-                                f"(unsafe predecessors: "
-                                + ", ".join(
-                                    f"{blocker_label}="
-                                    f"{node_outcomes.get(blocker_id, 'missing')}"
-                                    for blocker_id, blocker_label in zip(
-                                        blockers, blocker_labels
+                        results.append(
+                            {
+                                "node": label,
+                                "success": False,
+                                "error": "No command",
+                            }
+                        )
+                        errors.append({"node": label, "error": "No command"})
+                        return False
+
+                # TEA-CLI-008: Include unique index in window name to prevent collision (TECH-002)
+                window_name = re.sub(r"[^a-zA-Z0-9_-]", "_", label)[:25]
+                # Add the position in the phase to ensure uniqueness
+                window_name = f"{window_name}_{phase_idx}_{window_idx}"
+                typer.echo(f"  Starting: {label}", err=True)
+
+                # "=name:" is an exact session target. A bare name can also match
+                # a window of the same name in the session of the caller.
+                subprocess.run(
+                    f"tmux new-window -t ={dot_session}: -n {window_name}",
+                    shell=True,
+                    executable="/bin/bash",
+                )
+                time.sleep(0.3)
+                # TEA-CLI-008: Capture exit code to temp file (AC-7)
+                exit_code_file = f"/tmp/tea_dot_exit_{run_id}_{window_name}"
+                subprocess.run(
+                    [
+                        "tmux",
+                        "send-keys",
+                        "-t",
+                        f"={dot_session}:={window_name}",
+                        f"{cmd}; echo $? > {exit_code_file}; exit",
+                        "Enter",
+                    ],
+                    check=True,
+                )
+                active_windows[window_name] = (
+                    node_id,
+                    label,
+                    time.time(),
+                    exit_code_file,
+                )
+                return True
+
+            def poll_windows() -> List[Tuple[str, bool]]:
+                """Reap ended or timed-out windows; return (node_id, success) pairs."""
+                completed = []
+                finished = []
+                for window_name, (
+                    node_id,
+                    label,
+                    start,
+                    exit_code_file,
+                ) in active_windows.items():
+                    result = subprocess.run(
+                        f"tmux list-windows -t ={dot_session} -F '#{{window_name}}' 2>/dev/null "
+                        f"| grep -Fxq -- '{window_name}'",
+                        shell=True,
+                        executable="/bin/bash",
+                    )
+                    if result.returncode != 0:
+                        # Window closed - read exit code from temp file (AC-7, AC-8)
+                        elapsed = time.time() - start
+                        exit_code = None
+                        node_success = False
+                        error_msg = None
+
+                        try:
+                            if os.path.exists(exit_code_file):
+                                with open(exit_code_file, "r") as f:
+                                    exit_code_str = f.read().strip()
+                                    exit_code = (
+                                        int(exit_code_str)
+                                        if exit_code_str
+                                        else None
                                     )
-                                )
-                                + ")",
+                                # Clean up temp file immediately after reading
+                                os.remove(exit_code_file)
+                            else:
+                                error_msg = "Exit code file not found"
+                        except (ValueError, IOError) as read_err:
+                            error_msg = f"Failed to read exit code: {read_err}"
+
+                        if exit_code == 0:
+                            node_success = True
+                            typer.echo(
+                                f"  ✓ Completed: {label} ({elapsed:.1f}s)",
                                 err=True,
                             )
-                            node_outcomes[node_id] = "blocked"
-                            dependency_blocked.append(
+                        elif exit_code is not None:
+                            error_msg = f"Exit code {exit_code}"
+                            typer.echo(
+                                f"  ✗ Failed: {label} (exit code {exit_code}, {elapsed:.1f}s)",
+                                err=True,
+                            )
+                        else:
+                            # exit_code is None, error_msg is already set
+                            typer.echo(
+                                f"  ✗ Failed: {label} ({error_msg}, {elapsed:.1f}s)",
+                                err=True,
+                            )
+
+                        result_entry = {
+                            "node": label,
+                            "success": node_success,
+                            "elapsed": round(elapsed, 1),
+                        }
+                        if exit_code is not None:
+                            result_entry["exit_code"] = exit_code
+                        if error_msg:
+                            result_entry["error"] = error_msg
+
+                        results.append(result_entry)
+                        finished.append((node_id, node_success))
+                        if not node_success:
+                            errors.append(
                                 {
-                                    "node_id": node_id,
                                     "node": label,
-                                    "predecessor_ids": blockers,
-                                    "predecessors": blocker_labels,
-                                    "predecessor_outcomes": [
-                                        node_outcomes.get(item, "missing")
-                                        for item in blockers
-                                    ],
+                                    "error": error_msg
+                                    or f"Exit code {exit_code}",
                                 }
                             )
-                            skipped_count += 1
-                            continue
 
-                        # Determine command: workflow mode or command mode
-                        if resolved_dot_workflow:
-                            # Workflow mode: run workflow with node label as input
-                            # TEA-CLI-001: Pass URL directly to subprocess (tea run supports URLs)
-                            input_data = {"arg": label, **extra_input}
-                            input_json = json.dumps(input_data)
-                            cmd = f"{dot_exec} run {resolved_dot_workflow} --input '{input_json}'"
-                        else:
-                            # Command mode: use node's command attribute
-                            cmd = node.command if node else None
-                            if not cmd:
-                                cmd = analyzed.node_commands.get(label)
-                            if not cmd:
-                                typer.echo(
-                                    f"  ✗ Failed: {label} (No command)", err=True
-                                )
-                                results.append(
-                                    {
-                                        "node": label,
-                                        "success": False,
-                                        "error": "No command",
-                                    }
-                                )
-                                node_outcomes[node_id] = "failed"
-                                errors.append({"node": label, "error": "No command"})
-                                continue
-
-                        # TEA-CLI-008: Include unique index in window name to prevent collision (TECH-002)
-                        window_name = re.sub(r"[^a-zA-Z0-9_-]", "_", label)[:25]
-                        # Add batch index to ensure uniqueness
-                        window_idx = batch_start + batch.index(node_id)
-                        window_name = f"{window_name}_{phase_idx}_{window_idx}"
-                        typer.echo(f"  Starting: {label}", err=True)
-
+                        completed.append(window_name)
+                    elif time.time() - start > timeout_secs:
+                        # Timeout case (AC-9 - preserve existing timeout logic)
+                        typer.echo(
+                            f"  ✗ Failed: {label} (Timeout)", err=True
+                        )
+                        results.append(
+                            {
+                                "node": label,
+                                "success": False,
+                                "error": "Timeout",
+                            }
+                        )
+                        errors.append({"node": label, "error": "Timeout"})
+                        finished.append((node_id, False))
                         subprocess.run(
-                            f"tmux new-window -t {dot_session} -n {window_name}",
+                            f"tmux kill-window -t ={dot_session}:={window_name}",
                             shell=True,
                             executable="/bin/bash",
                         )
-                        time.sleep(0.3)
-                        # TEA-CLI-008: Capture exit code to temp file (AC-7)
-                        exit_code_file = f"/tmp/tea_dot_exit_{run_id}_{window_name}"
-                        subprocess.run(
-                            [
-                                "tmux",
-                                "send-keys",
-                                "-t",
-                                f"{dot_session}:{window_name}",
-                                f"{cmd}; echo $? > {exit_code_file}; exit",
-                                "Enter",
-                            ],
-                            check=True,
-                        )
-                        active_windows[window_name] = (
-                            node_id,
-                            label,
-                            time.time(),
-                            exit_code_file,
-                        )
+                        # Clean up temp file if it exists
+                        if os.path.exists(exit_code_file):
+                            try:
+                                os.remove(exit_code_file)
+                            except OSError:
+                                pass
+                        completed.append(window_name)
+                for w in completed:
+                    del active_windows[w]
+                return finished
 
+            def report_blocked(
+                node_id: str, blockers: List[str], outcomes: List[str]
+            ) -> None:
+                """Report a node that cannot run, with its unsafe predecessors."""
+                node = parsed.nodes.get(node_id)
+                label = node.label if node else node_id
+                blocker_labels = [
+                    parsed.nodes[item].label if parsed.nodes.get(item) else item
+                    for item in blockers
+                ]
+                unsafe = ", ".join(
+                    f"{blocker_label}={outcome}"
+                    for blocker_label, outcome in zip(blocker_labels, outcomes)
+                )
+                typer.echo(
+                    f"  Dependency-blocked: {label} [id={node_id}] "
+                    f"(unsafe predecessors: {unsafe})",
+                    err=True,
+                )
+                dependency_blocked.append(
+                    {
+                        "node_id": node_id,
+                        "node": label,
+                        "predecessor_ids": blockers,
+                        "predecessors": blocker_labels,
+                        "predecessor_outcomes": outcomes,
+                    }
+                )
+
+            not_started: List[str] = []
+
+            if dot_schedule is DotSchedule.ready:
+                from the_edge_agent.dot_scheduler import ReadyScheduler
+
+                # node_id -> (phase, position in phase), used in window names
+                positions = {
+                    node_id: (phase_idx, window_idx)
+                    for phase_idx, level in enumerate(levels, 1)
+                    for window_idx, node_id in enumerate(level)
+                }
+                start_position = (start_wave, start_step - 1)
+                resume_skipped = {
+                    node_id
+                    for node_id, position in positions.items()
+                    if position < start_position
+                }
+                skipped_count += len(resume_skipped)
+
+                if dot_dependency_safe_continue:
+                    policy = "prune"
+                elif dot_stop_on_failure:
+                    policy = "stop"
+                else:
+                    policy = "legacy"
+                scheduler = ReadyScheduler(
+                    levels,
+                    predecessors,
+                    max_parallel=dot_max_parallel,
+                    policy=policy,
+                    skipped=resume_skipped,
+                )
+
+                while not scheduler.finished:
+                    # One node at a time: a node without a command fails at launch,
+                    # and the policy must apply before the next node starts.
+                    while started := scheduler.start_ready(limit=1):
+                        node_id = started[0]
+                        if not launch_node(node_id, *positions[node_id]):
+                            scheduler.record(node_id, False)
+                    if active_windows:
+                        time.sleep(DOT_POLL_INTERVAL)
+                        for node_id, success in poll_windows():
+                            scheduler.record(node_id, success)
+                    for blocked_node in scheduler.take_blocked():
+                        report_blocked(
+                            blocked_node.node_id,
+                            list(blocked_node.predecessors),
+                            list(blocked_node.outcomes),
+                        )
+                        skipped_count += 1
+
+                not_started = scheduler.not_started()
+            else:
+                for phase_idx, level in enumerate(levels, 1):
+                    # TEA-CLI-009: Skip entire waves before start_wave (AC-2)
+                    if phase_idx < start_wave:
+                        typer.echo(
+                            f"\n>>> Phase {phase_idx}/{len(levels)}: {len(level)} node(s) [SKIPPED]",
+                            err=True,
+                        )
+                        skipped_count += len(level)
+                        for node_id in level:
+                            node_outcomes[node_id] = "resume-skipped"
+                        continue
+
+                    phase_size = len(level)
                     typer.echo(
-                        f"  Waiting for {len(active_windows)} window(s)...", err=True
+                        f"\n>>> Phase {phase_idx}/{len(levels)}: {phase_size} node(s)...",
+                        err=True,
                     )
 
-                    while active_windows:
-                        time.sleep(poll_interval)
-                        completed = []
-                        for window_name, (
-                            node_id,
-                            label,
-                            start,
-                            exit_code_file,
-                        ) in active_windows.items():
-                            result = subprocess.run(
-                                f"tmux list-windows -t {dot_session} 2>/dev/null | grep -q '{window_name}'",
-                                shell=True,
-                                executable="/bin/bash",
+                    for batch_start in range(0, phase_size, dot_max_parallel):
+                        batch = level[batch_start : batch_start + dot_max_parallel]
+
+                        for node_id in batch:
+                            node = parsed.nodes.get(node_id)
+                            label = node.label if node else node_id
+
+                            # TEA-CLI-009: Skip steps before start_step in starting wave only (AC-8, AC-12)
+                            step_idx = level.index(node_id) + 1  # 1-based step index
+                            if phase_idx == start_wave and step_idx < start_step:
+                                typer.echo(f"  Skipping step {step_idx}: {label}", err=True)
+                                skipped_count += 1
+                                node_outcomes[node_id] = "resume-skipped"
+                                continue
+
+                            blockers = (
+                                failed_dot_predecessors(
+                                    node_id, predecessors, node_outcomes
+                                )
+                                if dot_dependency_safe_continue
+                                else []
                             )
-                            if result.returncode != 0:
-                                # Window closed - read exit code from temp file (AC-7, AC-8)
-                                elapsed = time.time() - start
-                                exit_code = None
-                                node_success = False
-                                error_msg = None
-
-                                try:
-                                    if os.path.exists(exit_code_file):
-                                        with open(exit_code_file, "r") as f:
-                                            exit_code_str = f.read().strip()
-                                            exit_code = (
-                                                int(exit_code_str)
-                                                if exit_code_str
-                                                else None
-                                            )
-                                        # Clean up temp file immediately after reading
-                                        os.remove(exit_code_file)
-                                    else:
-                                        error_msg = "Exit code file not found"
-                                except (ValueError, IOError) as read_err:
-                                    error_msg = f"Failed to read exit code: {read_err}"
-
-                                if exit_code == 0:
-                                    node_success = True
-                                    typer.echo(
-                                        f"  ✓ Completed: {label} ({elapsed:.1f}s)",
-                                        err=True,
-                                    )
-                                elif exit_code is not None:
-                                    error_msg = f"Exit code {exit_code}"
-                                    typer.echo(
-                                        f"  ✗ Failed: {label} (exit code {exit_code}, {elapsed:.1f}s)",
-                                        err=True,
-                                    )
-                                else:
-                                    # exit_code is None, error_msg is already set
-                                    typer.echo(
-                                        f"  ✗ Failed: {label} ({error_msg}, {elapsed:.1f}s)",
-                                        err=True,
-                                    )
-
-                                result_entry = {
-                                    "node": label,
-                                    "success": node_success,
-                                    "elapsed": round(elapsed, 1),
-                                }
-                                if exit_code is not None:
-                                    result_entry["exit_code"] = exit_code
-                                if error_msg:
-                                    result_entry["error"] = error_msg
-
-                                results.append(result_entry)
-                                node_outcomes[node_id] = (
-                                    "succeeded" if node_success else "failed"
+                            if blockers:
+                                report_blocked(
+                                    node_id,
+                                    blockers,
+                                    [node_outcomes.get(b, "missing") for b in blockers],
                                 )
-                                if not node_success:
-                                    errors.append(
-                                        {
-                                            "node": label,
-                                            "error": error_msg
-                                            or f"Exit code {exit_code}",
-                                        }
-                                    )
+                                node_outcomes[node_id] = "blocked"
+                                skipped_count += 1
+                                continue
 
-                                completed.append(window_name)
-                            elif time.time() - start > timeout_secs:
-                                # Timeout case (AC-9 - preserve existing timeout logic)
-                                typer.echo(
-                                    f"  ✗ Failed: {label} (Timeout)", err=True
-                                )
-                                results.append(
-                                    {
-                                        "node": label,
-                                        "success": False,
-                                        "error": "Timeout",
-                                    }
-                                )
-                                errors.append({"node": label, "error": "Timeout"})
+                            window_idx = batch_start + batch.index(node_id)
+                            if not launch_node(node_id, phase_idx, window_idx):
                                 node_outcomes[node_id] = "failed"
-                                subprocess.run(
-                                    f"tmux kill-window -t {dot_session}:{window_name}",
-                                    shell=True,
-                                    executable="/bin/bash",
-                                )
-                                # Clean up temp file if it exists
-                                if os.path.exists(exit_code_file):
-                                    try:
-                                        os.remove(exit_code_file)
-                                    except OSError:
-                                        pass
-                                completed.append(window_name)
-                        for w in completed:
-                            del active_windows[w]
 
-                # TEA-CLI-008: Check for stop-on-failure after phase completes (AC-10, AC-12)
-                if errors and dot_stop_on_failure:
-                    # Calculate skipped phases
-                    remaining_phases = list(range(phase_idx + 1, len(levels) + 1))
-                    skipped_phases = remaining_phases
-                    stopped_due_to_failure = True
-                    break
+                        typer.echo(
+                            f"  Waiting for {len(active_windows)} window(s)...", err=True
+                        )
+
+                        while active_windows:
+                            time.sleep(DOT_POLL_INTERVAL)
+                            for node_id, success in poll_windows():
+                                node_outcomes[node_id] = "succeeded" if success else "failed"
+
+                    # TEA-CLI-008: Check for stop-on-failure after phase completes (AC-10, AC-12)
+                    if errors and dot_stop_on_failure:
+                        # Calculate skipped phases
+                        remaining_phases = list(range(phase_idx + 1, len(levels) + 1))
+                        skipped_phases = remaining_phases
+                        stopped_due_to_failure = True
+                        break
 
             # Summary (AC-11: show failed nodes and skipped phases)
             # TEA-CLI-009: Include skipped count in summary (AC-14)
@@ -1538,8 +1637,20 @@ def run(
                     err=True,
                 )
 
-            # AC-13: Exit code 1 when any node failed
-            if errors or dependency_blocked:
+            if not_started:
+                typer.echo("", err=True)
+                for node_id in not_started:
+                    node = parsed.nodes.get(node_id)
+                    label = node.label if node else node_id
+                    typer.echo(f"Not started: {label} [id={node_id}]", err=True)
+                if dot_stop_on_failure:
+                    typer.echo(
+                        "  (Use --dot-dependency-safe-continue to continue safe independent paths)",
+                        err=True,
+                    )
+
+            # AC-13: Exit code 1 when any node failed or did not run
+            if errors or dependency_blocked or not_started:
                 raise typer.Exit(1)
             return
 

@@ -1,25 +1,34 @@
 name: bmad-epic-waves
 description: |
-  BMad — fluxo de épico PARALELO por ondas: analisa dependências entre as stories do épico,
-  deriva as ondas (paralelizando o máximo que o grafo permite), roda cada story num git worktree
-  isolado, com integração (merge) e marcação de status serializada ao fim de cada onda. Quando
-  o épico fecha 100%, escreve a retrospective e flippa o pseudo-key epic-N para done.
+  BMad: executa em paralelo as stories de um ou mais épicos, na ordem das dependências.
+  Cada story roda num git worktree isolado. Ela começa quando as dependências dela terminam
+  e há vaga. O merge no branch atual do repo passa por uma fila, uma story por vez.
+  No fim, um review em lote avalia as stories. Os épicos completos recebem uma retrospectiva
+  e passam para done: com um épico, o agente da retrospectiva grava o status; com vários, um
+  só documento cobre a execução inteira e o código grava o status de cada épico completo.
 
-  Port direto do bmad-epic-waves.js (Claude Code Workflow tool) para tea YAML.
+  REQUISITO: uma versão do `tea` mais nova que a 0.10.1. Uma versão mais antiga rejeita a
+  opção `--dot-schedule`. Para conferir: `tea run --help` deve listar essa opção.
 
-  Mapeamento de primitivas:
-  - computeWaves() (JS, determinístico) → nó `run:` Python (port ipsis litteris).
-  - parallel() fan-out por onda → execution.run mode: graph com use_worktrees:true
-    (graph mode faz topológico + worktree por task + merge).
-  - agent(prompt,{schema}) → llm.call codex + marcadores FINAL_STATUS/EDGE/...
-  - sprint-status done no merge (serial, mergePrompt) → nó run: Python (determinístico).
+  Guias: docs/guides/bmad-epic-waves-batch-review.md (operação, registros, fechamento) e
+  docs/guides/bmad-epic-waves-js-migration.md (argumentos do antigo workflow em JavaScript).
+
+  Quem faz o quê:
+  - Um agente lê as stories e devolve só as arestas do grafo. O código calcula as ondas.
+  - As ondas são o plano, não a ordem de início. `tea run --from-dot --dot-schedule ready`
+    inicia as stories em janelas do tmux.
+  - O código faz os merges e as marcações de status das stories integradas.
+
+  LIMITE CONHECIDO: uma nova execução trata uma story em `review` como candidata e a
+  desenvolve de novo. Para repetir só o review, use o comando da seção "Repetir o Review"
+  do relatório. Não grave `done` à mão para passar por um review interrompido ou incompleto:
+  a próxima execução pode fechar o épico com o achado aberto.
 
   REDES DE SEGURANÇA (portadas do JS depois de incidentes reais em uso):
-  - **Lock cross-run** em `<repo>/.claude/.bmad-epic-waves.lock`: duas invocações DESTE
-    workflow em épicos DIFERENTES no mesmo repo disputavam a mesma árvore de trabalho
-    (HEAD destacado, merge intercalado, stash de irmão). Aqui o lock é código Python
-    determinístico (`mkdir` atômico + token de dono + heartbeat + roubo só quando
-    comprovadamente parado), não instrução de prompt.
+  - **Lock cross-run** em `<git common dir>/bmad-epic-waves.lock`: duas invocações DESTE
+    workflow no mesmo repo disputavam a mesma árvore de trabalho (HEAD destacado, merge
+    intercalado, stash de irmão). O lock é um `flock` exclusivo: o kernel o solta quando o
+    processo termina, então não existe lock velho para apagar.
   - **Bloqueio cross-épico:** uma story cuja Task 0 exige story de OUTRO épico ainda não
     done não é despachada (`blocked_external_dependency`) em vez de gastar um agente que
     descobre o mesmo impedimento no meio da implementação. Requer `deps` NÃO fornecido.
@@ -33,13 +42,22 @@ description: |
   - **Retry único** de dev/review que morrem sem produzir report (dentro do story-cycle).
 
   Input (--input JSON):
-    arg (obrigatório): "epic-10", "10" ou 10
+    arg (obrigatório): um épico ("epic-10", "10" ou 10), uma lista ("8,29") ou "all"/"pending"
+      (toda story que não está done). "all" pula épicos sem story candidata: para fechar um
+      épico que já tem todas as stories done, use o número dele ou uma lista explícita.
     repo_path (obrigatório): path absoluto do repo alvo
-    only_wave (int, opcional): roda só a onda N (respeita teto de agentes)
-    max_review_cycles (int, default 3): ciclos de review AUTOMÁTICO por story.
+    only_wave (int, opcional): começa na onda N e roda também as ondas seguintes. As stories
+      puladas contam como dependências terminadas. Para um subconjunto, use `story_keys`.
+    story_keys (list, opcional): roda só estas stories. Exige a key completa.
+    dot_max_parallel (int, default 4): máximo de stories ativas ao mesmo tempo.
+    test_command (str, opcional): suíte completa do repo. Sem valor, o workflow procura em
+      Makefile, pyproject.toml, package.json e Cargo.toml. Sem suíte, nenhum épico fecha.
+    max_review_cycles (int, default 3): ciclos de review AUTOMÁTICO por story (modo `per_story`).
       `0` desliga o review (dev -> finish); `1` roda um review e, se reprovar, um único
       fix final que não é re-revisado. Ver `review_handoff`.
-    review_mode (str, "per_story"|"batch_end"; default "per_story"):
+    review_mode (str, "per_story"|"batch_end"; default "batch_end"):
+      Sem `review_mode`, passar `max_review_cycles` ou `review_handoff` mantém `per_story`.
+      Com `review_mode: "batch_end"` explícito, esses dois campos são ignorados (com aviso).
       `per_story` = comportamento clássico: cada story passa pelos ciclos de review no
       próprio worktree antes de integrar.
       `batch_end` = todas as stories rodam nas ondas SEM review por story (força
@@ -47,10 +65,11 @@ description: |
       e, ao final de todas as ondas, executa um batch code review paralelo, read-only e
       cross-model (com fallback opcional de provider, loop opcional de fix+teste+re-review
       e promoção automática das `APPROVED` para `done` antes do `verify_epic`).
-    defer_tests (bool, default false): quando true, cada story pula a suíte completa
-      (`test_command`) dentro do próprio worktree (roda apenas testes direcionados + lint)
+    defer_tests (bool, default true em `batch_end`, false em `per_story`): quando true,
+      cada story pula a suíte completa (`test_command`) dentro do próprio worktree
+      (roda apenas testes direcionados + lint)
       e a suíte completa roda uma vez após todas as ondas integrarem (no `batch_review`
-      e/ou `verify_epic`). Ideal em conjunto com `review_mode: "batch_end"`.
+      e/ou `verify_epic`).
     batch_review_max_stories (int, default 4): máximo de stories por lote no review final
       (agrupadas por épico em lotes balanceados).
     batch_review_max_parallel (int, default 4): lotes revisados em paralelo por pool.
@@ -61,6 +80,12 @@ description: |
       false quando <=1): se true, roda um agente de fix consolidado para todos os achados
       verificados das stories `CHANGES_REQUESTED`, valida a suíte, commita e dispara a
       próxima rodada de verificação.
+    batch_review_integration_pass (bool, default true): quando a primeira rodada tem mais
+      de um lote, roda em paralelo mais um revisor read-only sobre `run_base_head..HEAD`,
+      só para defeitos ENTRE stories. Um achado reabre toda story citada. Se o passe
+      falhar em todos os providers, nenhuma story é promovida. O revisor responde em JSON
+      estrito: uma resposta fora do formato conta como falha do provider. O passe também roda
+      quando um registro anterior o deixou pendente ou quando o código mudou depois dele.
     batch_review_providers (list, opcional): lista de pools paralelos de review cross-model
       com balanceamento round-robin e fallback automático entre si. Aceita strings
       (`["claude", "codex"]`) ou dicts (`[{"harness":"claude","model":"claude-opus-5","workers":4}, ...]`).
@@ -75,10 +100,22 @@ description: |
       consolidado no batch review (mesma sintaxe agnóstica de dev_harness).
     batch_review_fix_harness_command (str, opcional): override explícito de executável do fix.
     batch_review_fix_model (str, opcional; default dev_model): modelo do agente de fix.
-    batch_review_output_dir (str, opcional; default <receipts_dir>/batch-review): diretório
-      para prompts, relatórios por lote, progress.json retomável e relatório consolidado.
+    batch_review_output_dir (str, opcional; default
+      <git common dir>/tea-epic-waves/batch-review/<epic_key>/<12 primeiros caracteres de
+      run_base_head>): diretório para prompts, relatórios por lote, progress.json retomável,
+      relatório consolidado e batch-review-run.json. O default sobrevive a reboot, não aparece
+      no `git status` e nenhuma execução o apaga. Com stories pendentes, o relatório imprime o
+      comando que repete o review.
+      Se um diretório explícito guarda outra execução com passe de integração pendente, esta
+      grava em <diretório>/<12 primeiros caracteres de run_base_head> e avisa.
+      Uma nova execução com stories de outra que ainda tem o passe pendente herda esse passe:
+      a base mais antiga, todas as stories e os achados abertos.
     batch_review_timeout (int, default 1800): timeout (s) por lote de review.
     batch_review_fix_timeout (int, default 3600): timeout (s) do agente de fix consolidado.
+    dev_timeout (int, default 7200): timeout (s) do agente de desenvolvimento de cada story.
+    dev_idle_timeout (int, default 1800): segundos sem saída até encerrar esse agente.
+    suite_timeout (int, default 1800): timeout (s) da suíte completa (`test_command`) no batch
+      review e no verify_epic.
     batch_review_extra_rules (str, opcional): regras extras de segurança/revisão do repo
       injetadas nos prompts de review e fix em lote.
     review_handoff (str, "block"|"manual"; default: manual quando max_review_cycles<=1,
@@ -105,16 +142,19 @@ description: |
       dev_harness: "agy", "claude", "codex", "claude-b", "<família>:<binário>"). Por
       padrão roda `claude-opus-5-5-high` via `agy`.
     review_harness_command (str, opcional): override explícito de executável/wrapper para review_harness.
-    run_retrospective (bool, default true)
-    flip_epic_status (bool, default true)
+    run_retrospective (bool, default true): uma retrospectiva por execução, se ao menos um
+      épico estiver completo. Com false, o workflow também não fecha épicos.
+    flip_epic_status (bool, default true): com false, escreve o documento e mantém o status.
     dry_run (bool, default false): só computa e loga o plano de ondas, não executa
     stop_after_prep (bool, default false): cria as stories faltantes e para
-    auto_create_stories (bool, default true)
+    auto_create_stories (bool): sem efeito hoje. O workflow sempre cria as stories faltantes.
     deps (dict, opcional): override do grafo {to: [from,...]}; pula inferência
       ⚠️ passar deps pula TAMBÉM a detecção de bloqueio cross-épico e a classificação
       de complexidade — as duas pegam carona na leitura que o agente de grafo já faz.
     reprocess_done (bool, default false)
-    stop_on_wave_failure (bool, default true)
+    stop_on_wave_failure (bool, default false): false bloqueia só os descendentes da story
+      que falhou (--dot-dependency-safe-continue); true não inicia nenhuma story nova
+      depois da primeira falha
     skills_dir (str, opcional): default auto-detectado ({repo_path}/.claude/skills,
       .agent/skills ou .agents/skills)
     auto_model (bool, default true): o agente de grafo classifica complexidade e riscos.
@@ -143,7 +183,9 @@ description: |
       agora restrito aos conflitos que passam na elegibilidade mecânica acima.
     integrate_in_flight (bool, default true): fila de merge — cada story integra no fim
       do próprio nó do DOT, em vez de todas em lote depois da onda; a serialização é o
-      mesmo lock cross-run (agora flock), então a fila também vale entre invocações
+      mesmo lock cross-run (agora flock), então a fila também vale entre invocações.
+      Ligado, cada story começa assim que as dependências terminam (--dot-schedule ready);
+      desligado, o nó acaba antes do merge e a execução volta às ondas (--dot-schedule waves)
     reuse_preserved_worktrees (bool, default true): retoma a worktree/branch
       `story/<key>` preservada por uma execução interrompida; não descarta commits
       pendentes e recusa a retomada se a árvore estiver suja ou em outro caminho
@@ -164,12 +206,13 @@ state_schema:
   epic_num: str
   epic_key: str
   max_review_cycles: int
-  review_mode: str            # per_story (default) | batch_end
-  defer_tests: bool           # default false: adia suíte completa para o fim do épico
+  review_mode: str            # batch_end (default) | per_story
+  defer_tests: bool           # default true em batch_end: adia suíte completa para o fim do épico
   batch_review_max_stories: int
   batch_review_max_parallel: int
   batch_review_max_rounds: int
   batch_review_auto_fix: bool
+  batch_review_integration_pass: bool  # default true: revisa o épico inteiro se houver mais de um lote
   batch_review_providers: list
   review_fallback_harness: str
   review_fallback_harness_command: str
@@ -180,6 +223,9 @@ state_schema:
   batch_review_output_dir: str
   batch_review_timeout: int
   batch_review_fix_timeout: int
+  dev_timeout: int
+  dev_idle_timeout: int
+  suite_timeout: int
   batch_review_extra_rules: str
   batch_review_result: dict
   batch_review_report_path: str
@@ -239,7 +285,8 @@ state_schema:
   merged_ok: list             # stories mergeadas sem conflito
   merged_tips: dict            # {story_key: commit_tip} comprovados no HEAD final
   merged_branches: dict        # {story_key: branch} deletadas só após gate final verde
-  merge_conflicts: list       # stories com conflito de merge (fail-closed)
+  merge_conflicts: list       # toda story não integrada (fail-closed), não só conflito de merge
+  unmerged_reasons: dict      # {story_key: {kind, reason}}; kind: failed, blocked, not_started, conflict, not_merged
   # ---- fila de merge (integração serializada por flock no repo principal) ----
   integrate_in_flight: bool     # default true: cada story mergeia no fim do PRÓPRIO nó
   mark_status_in_flight: bool   # default true: o merge de cada story já flippa o status dela
@@ -253,6 +300,8 @@ state_schema:
   post_merge_head: str       # HEAD com merged_ok, antes dos merges resolvidos (pra git reset)
   resolution_output: str     # output do resolve_conflicts (LLM)
   resolution_recovery: dict   # {story_key: recovery/ref} antes de rollback fail-closed
+  rollback_ok: bool           # False: o git recusou o rollback e a execução parou
+  rollback_note: str          # o que o usuário precisa fazer quando rollback_ok é False
   marked_done: list
   marked_review: list           # integradas mas SEM aprovação: pendentes de review humano
   all_done: bool
@@ -261,6 +310,13 @@ state_schema:
   suite_green: bool
   suite_covers_the_epic: bool
   suite_that_covers: str
+  closed_epics: list          # multi-épico: ["epic-1"] completos, calculados em código
+  open_epics: dict            # multi-épico: {"epic-11": ["11-2-d"]} stories que mantêm o épico aberto
+  epics_flipped: list         # épicos que close_epics gravou como done
+  closure_inputs: dict        # multi-épico: status e fatos usados no cálculo, conferidos de novo antes do flip
+  closure_note: str           # multi-épico: por que nenhum épico fechou
+  retro_base_head: str        # multi-épico: HEAD antes do agente da retrospectiva
+  retro_document_path: str    # multi-épico: path livre para o documento, calculado em código
   retro_output: str
   final_status: str
   # ---- redes de segurança portadas do JS ----
@@ -330,6 +386,9 @@ settings:
         - "high"
         - "--autocompact"
         - "1M"
+        - "--output-format"
+        - "stream-json"
+        - "--verbose"
       stdin_mode: pipe
       verbose: true
       timeout: 7200
@@ -866,6 +925,17 @@ nodes:
     run: |
       import os, re, json
 
+      # Um limite inválido para aqui, antes dos worktrees e dos agentes de desenvolvimento.
+      limits = {}
+      for _name, _default in (("dev_timeout", 7200), ("dev_idle_timeout", 1800), ("suite_timeout", 1800)):
+          _raw = state.get(_name) or _default
+          try:
+              limits[_name] = int(_raw)
+          except (TypeError, ValueError):
+              limits[_name] = 0
+          if limits[_name] <= 0:
+              raise ValueError(f"{_name} inválido: {_raw!r} (esperado inteiro > 0, em segundos)")
+
       candidates = state.get("candidates", [])
       stories = state.get("stories", [])
       epic_num = state.get("epic_num", "")
@@ -1313,10 +1383,17 @@ nodes:
       _tea_home = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(tea_bin))))
       _default_subgraph = os.path.join(_tea_home, "examples", "workflows", "bmad-story-cycle.yaml")
       if not os.path.isfile(_default_subgraph):
-          _default_subgraph = "/home/ubuntu/src/the_edge_agent/examples/workflows/bmad-story-cycle.yaml"
+          # Venv fora do checkout: usa o ciclo do mesmo código que está rodando. Um caminho fixo
+          # misturaria duas versões sem aviso.
+          import the_edge_agent as _tea_pkg
+          _tea_home = os.path.realpath(os.path.join(os.path.dirname(_tea_pkg.__file__), "..", "..", ".."))
+          _default_subgraph = os.path.join(_tea_home, "examples", "workflows", "bmad-story-cycle.yaml")
       subgraph_path = state.get("subgraph_path") or _default_subgraph
       if not os.path.isabs(subgraph_path):
           subgraph_path = os.path.join(_tea_home, subgraph_path)
+      if not os.path.isfile(subgraph_path):
+          raise FileNotFoundError(f"ciclo da story não encontrado: {subgraph_path}; informe subgraph_path")
+      print(f"Ciclo da story: {subgraph_path}")
       skills_dir = state.get("skills_dir")
       if not skills_dir:
           for _rel in (".claude/skills", ".agent/skills", ".agents/skills"):
@@ -1349,6 +1426,7 @@ nodes:
       receipts_dir = state.get("receipts_dir") or os.path.join(tempfile.gettempdir(), "tea-epic-waves", f"receipts-{epic_key}")
       # Every stage changes cwd; resolve a configured relative directory once.
       receipts_dir = os.path.realpath(os.path.join(repo_abs, receipts_dir))
+      refused_worktrees = set()
       if not dry:
           import shutil
           shutil.rmtree(receipts_dir, ignore_errors=True)  # receita velha é de OUTRO run
@@ -1368,6 +1446,7 @@ nodes:
                   _wt = line.split(" ", 1)[1]
               elif line.startswith("branch refs/heads/") and _wt:
                   registered[line.removeprefix("branch refs/heads/")] = _wt
+          from the_edge_agent.bmad_epic_waves_integrate import worktree_refusal
           planned = []
           for k in keys:
               wt_path = os.path.join(wt_base, k.replace("/", "_"))
@@ -1378,17 +1457,19 @@ nodes:
               if contributes and reuse_preserved:
                   # O caminho precisa ser o da worktree esperada: executar uma story
                   # em outro checkout poderia misturar duas tentativas concorrentes.
-                  if existing_path and os.path.realpath(existing_path) != os.path.realpath(wt_path):
+                  if existing_path and os.path.exists(existing_path) and os.path.realpath(existing_path) != os.path.realpath(wt_path):
                       raise Exception(f"retomada recusada para {k}: {wt_branch}@{tip[:8]} está em outra worktree: {existing_path}")
                   if existing_path and os.path.exists(existing_path):
                       dirty = subprocess.run(["git", "status", "--porcelain"], cwd=existing_path, capture_output=True, text=True).stdout.strip()
                       if dirty:
                           raise Exception(f"retomada recusada para {k}: worktree preservada está suja; commits podem ser retomados, arquivos não commitados não serão descartados: {existing_path}")
                       reused = True
-                  elif existing_path is None:
-                      # A branch sobreviveu, mas o processo perdeu o registro da
-                      # worktree. Reanexa a branch sem recriá-la nem perder commits.
-                      r = subprocess.run(["git", "worktree", "add", wt_path, wt_branch], cwd=repo_abs, capture_output=True, text=True)
+                  else:
+                      # A branch sobreviveu, mas a worktree não: falta o registro ou a
+                      # pasta. Reanexa a branch sem recriá-la nem perder commits. Com o
+                      # registro de uma pasta apagada, o git só aceita com --force.
+                      force = ["--force"] if existing_path else []
+                      r = subprocess.run(["git", "worktree", "add", *force, wt_path, wt_branch], cwd=repo_abs, capture_output=True, text=True)
                       if r.returncode != 0:
                           raise Exception(f"reattach da worktree falhou para {k}: {r.stderr.strip()}")
                       reused = True
@@ -1398,21 +1479,28 @@ nodes:
               # a partir da ponta ATUAL do target: as stories das quais esta depende já
               # mergearam, então o dev enxerga o código delas em vez de desenvolver
               # sobre uma base anterior a elas.
-              base_sha = None
+              base_sha, refusal = None, ""
               if not in_flight:
                   from the_edge_agent.bmad_story_commit_evidence import canonical_commit
                   base_sha = canonical_commit(repo_abs, target_branch)
                   if not reused:
-                      if existing_path:
-                          subprocess.run(["git","worktree","remove","--force",existing_path], cwd=repo_abs, capture_output=True)
-                      subprocess.run(["git","branch","-D", wt_branch], cwd=repo_abs, capture_output=True)
-                  r = None if reused else subprocess.run(["git","worktree","add","-b", wt_branch, wt_path, base_sha],
+                      # Uma worktree sem commits pode ter a única cópia do trabalho da story.
+                      # A recusa para só esta story: o nó dela roda o prepare, que grava o recibo.
+                      refusal = next(filter(None, (worktree_refusal(repo_abs, p) for p in (existing_path, wt_path) if p)), "")
+                      if refusal:
+                          print(f"  {k}: worktree NÃO recriada, a story não vai rodar: {refusal}")
+                          refused_worktrees.add(k)
+                      else:
+                          if existing_path:
+                              subprocess.run(["git","worktree","remove","--force",existing_path], cwd=repo_abs, capture_output=True)
+                          subprocess.run(["git","branch","-D", wt_branch], cwd=repo_abs, capture_output=True)
+                  r = None if reused or refusal else subprocess.run(["git","worktree","add","-b", wt_branch, wt_path, base_sha],
                                      cwd=repo_abs, capture_output=True, text=True)
                   if r is not None and r.returncode != 0:
                       print(f"worktree add falhou para {k}: {r.stderr.strip()}")
                       raise Exception(f"worktree_create falhou para {k}: {r.stderr.strip()}")
               worktrees.append({"key": k, "path": wt_path, "branch": wt_branch, "reused": reused, "base_sha": base_sha})
-              planned.append(f"{k}{' (retomada)' if reused else ''}")
+              planned.append(f"{k}{' (recusada)' if refusal else ' (retomada)' if reused else ''}")
           verbo = "planejadas (criadas/retomadas no nó de cada story)" if in_flight else "criadas/retomadas"
           print(f"Worktrees {verbo}: {', '.join(planned)} em {wt_base}")
       else:
@@ -1421,10 +1509,13 @@ nodes:
       # skills_dir = repo principal (a worktree nao tem .claude/skills). Em dry_run, repo principal.
       # Política de review: per_story (clássico) vs batch_end (ondas rápidas sem review
       # por story + batch code review cross-model no final de todas as ondas).
-      review_mode = str(state.get("review_mode") or "per_story").strip().lower()
-      if review_mode not in {"per_story", "batch_end"}:
-          raise ValueError(f"review_mode inválido: {review_mode!r}; use 'per_story' ou 'batch_end'")
-      defer_tests = bool(state.get("defer_tests", False))
+      # Os nós seguintes leem review_mode/defer_tests resolvidos aqui (common_out).
+      from the_edge_agent.bmad_epic_waves_policy import resolve_review_policy
+      policy = resolve_review_policy(state)
+      review_mode, defer_tests = policy.review_mode, policy.defer_tests
+      print(f"Política de review: review_mode={review_mode}, defer_tests={defer_tests} ({policy.reason}).")
+      if policy.ignored_fields:
+          print(f"Campos ignorados em batch_end: {', '.join(policy.ignored_fields)}")
       review_spec = resolve_harness(
           state.get("review_harness"),
           command=state.get("review_harness_command") or "",
@@ -1445,11 +1536,19 @@ nodes:
       batch_review_auto_fix = (
           (batch_review_max_rounds >= 2) if raw_br_autofix is None else bool(raw_br_autofix)
       )
+      from the_edge_agent.bmad_epic_waves_policy import parse_flag
+      batch_review_integration_pass = parse_flag(
+          state.get("batch_review_integration_pass"), True, "batch_review_integration_pass")
+      # HEAD antes de qualquer merge desta rodada: é o que delimita o range do épico para
+      # a checagem de cobertura da suíte no verify, e identifica a rodada no review final.
+      run_base_head = subprocess.run(["git","rev-parse","HEAD"], cwd=repo_abs, capture_output=True, text=True).stdout.strip()
       batch_review_output_dir = str(state.get("batch_review_output_dir") or "").strip()
       if batch_review_output_dir and not os.path.isabs(batch_review_output_dir):
           batch_review_output_dir = os.path.realpath(os.path.join(repo_abs, batch_review_output_dir))
-      elif not batch_review_output_dir:
-          batch_review_output_dir = os.path.join(receipts_dir, "batch-review")
+      elif not batch_review_output_dir and run_base_head:
+          # Só calcula o caminho: quem cria o diretório é o nó batch_review.
+          from the_edge_agent.bmad_epic_waves_batch_review import default_review_output_dir
+          batch_review_output_dir = str(default_review_output_dir(repo_abs, epic_key, run_base_head))
 
       br_pools, br_fallbacks = [], []
       if review_mode == "batch_end":
@@ -1464,6 +1563,7 @@ nodes:
               StoryReviewInput as _StoryReviewInput,
               compute_short_ids as _compute_short_ids,
               plan_review_batches as _plan_review_batches,
+              INTEGRATION_BATCH_ID as _INTEGRATION_BATCH_ID,
           )
           br_pools, br_fallbacks = _resolve_br_providers(
               review_harness=review_harness_raw,
@@ -1495,7 +1595,8 @@ nodes:
               f"batch review final com pools={[p.label() for p in br_pools]}"
               + (f", fallback={[p.label() for p in br_fallbacks]}" if br_fallbacks else "")
               + f", max_stories={batch_review_max_stories}, max_parallel={batch_review_max_parallel}, "
-              f"max_rounds={batch_review_max_rounds}, auto_fix={batch_review_auto_fix}, defer_tests={defer_tests}."
+              f"max_rounds={batch_review_max_rounds}, auto_fix={batch_review_auto_fix}, "
+              f"integration_pass={batch_review_integration_pass}, defer_tests={defer_tests}."
           )
       else:
           # Ciclos de review + política de handoff. A normalização real (incluindo o default
@@ -1535,6 +1636,8 @@ nodes:
           "review_harness_command": review_harness_command,
           "test_command": "" if defer_tests else state.get("test_command", ""),
           "defer_tests": defer_tests,
+          "dev_timeout": limits["dev_timeout"],
+          "dev_idle_timeout": limits["dev_idle_timeout"],
           "target_branch": target_branch,
           "create_if_missing": False,  # PREP já criou tudo
           "max_review_cycles": review_cycles,
@@ -1552,7 +1655,9 @@ nodes:
       # IDs seguros no DOT (keys têm hífen): s<idx>; label = key (mostra no tmux/output)
       id_of = {k: f"s{i}" for i, k in enumerate(keys)}
       dot_dir = os.path.join(tempfile.gettempdir(), "tea-epic-waves")
-      payload_dir = os.path.join(dot_dir, f"payloads-{epic_key}")
+      # Nomes próprios no plano a seco: uma execução real dos mesmos épicos lê estes arquivos.
+      run_name = f"{epic_key}-dry" if dry else epic_key
+      payload_dir = os.path.join(dot_dir, f"payloads-{run_name}")
       os.makedirs(payload_dir, exist_ok=True)
       dot_payloads = {}
       lines = ['digraph epic_waves {', '  rankdir=TB;', '  node [shape=box];',
@@ -1602,7 +1707,7 @@ nodes:
           story_cmd = (f"{cd_prefix}{tea_bin} run {subgraph_path} --input @{payload_file}"
                  f" --fail-on-state 'final_status=incomplete'"
                  f" --fail-on-state 'final_status=missing_story_file'")
-          if in_flight:
+          if in_flight or k in refused_worktrees:
               # prepare && story-cycle && merge, encadeados por `&&`: o merge só roda se o
               # ciclo saiu 0 (o --fail-on-state acima), e o rc combinado é o que o
               # `tea --from-dot` grava no arquivo de exit code. Duas defesas para a mesma
@@ -1618,7 +1723,9 @@ nodes:
               mrg = f"{cli} merge {common_args} --path {wtmap[k]['path']} --sprint-status {common['sprint_status_path']}"
               if not bool(state.get("mark_status_in_flight", True)):
                   mrg += " --no-mark-status"
-              cmd = f"cd {repo_abs} && {prep} && {story_cmd} && cd {repo_abs} && {mrg}"
+              cmd = f"cd {repo_abs} && {prep} && {story_cmd}"
+              if in_flight:
+                  cmd += f" && cd {repo_abs} && {mrg}"
           else:
               cmd = story_cmd
           cmd_dot = cmd.replace('\\', '\\\\').replace('"', '\\"')
@@ -1640,14 +1747,10 @@ nodes:
       dot_content = "\n".join(lines)
       dot_dir = os.path.join(tempfile.gettempdir(), "tea-epic-waves")
       os.makedirs(dot_dir, exist_ok=True)
-      dot_path = os.path.join(dot_dir, f"{epic_key}.dot")
+      dot_path = os.path.join(dot_dir, f"{run_name}.dot")
       with open(dot_path, "w") as f:
           f.write(dot_content)
       print(f"DOT gerado: {dot_path} ({len(keys)} nós, {sum(len(v) for v in deps.values())} arestas)")
-
-      # HEAD antes de qualquer merge desta rodada: é o que delimita o range do épico para
-      # a checagem de cobertura da suíte no verify.
-      run_base_head = subprocess.run(["git","rev-parse","HEAD"], cwd=repo_abs, capture_output=True, text=True).stdout.strip()
 
       common_out = {
           "review_mode": review_mode, "defer_tests": defer_tests,
@@ -1656,6 +1759,7 @@ nodes:
           "batch_review_max_parallel": batch_review_max_parallel,
           "batch_review_max_rounds": batch_review_max_rounds,
           "batch_review_auto_fix": batch_review_auto_fix,
+          "batch_review_integration_pass": batch_review_integration_pass,
           "batch_review_output_dir": batch_review_output_dir,
           "graph_edges": edges, "graph_analysis": analysis,
           "external_blockers": external_blockers, "blocked_stories": sorted(blocked_all),
@@ -1690,6 +1794,9 @@ nodes:
               for _b in _preview_batches:
                   _prov_lbl = br_pools[_b.primary_provider_idx % len(br_pools)].label() if br_pools else f"{review_harness}:{review_model}"
                   print(f"  {_b.batch_id} [{_prov_lbl}]: {', '.join(s.key for s in _b.stories)}")
+              if batch_review_integration_pass and len(_preview_batches) > 1:
+                  _prov_lbl = br_pools[len(_preview_batches) % len(br_pools)].label()
+                  print(f"  {_INTEGRATION_BATCH_ID} [{_prov_lbl}]: defeitos entre as {len(keys)} stories")
           if auto_model:
               _dev_cmd_note = f" cmd={dev_harness_command}" if dev_harness_command != dev_harness else ""
               _rev_cmd_note = f" cmd={review_harness_command}" if review_harness_command != review_harness else ""
@@ -1716,11 +1823,15 @@ nodes:
 
   # ============================================================================
   # RUN WAVES — DOT nativo (tea run --from-dot). execution.run NÃO existe no tea
-  # 0.9.108; o DOT é a primitiva nativa de ondas com dependências (topological sort
-  # + paralelo via tmux + retomada por wave/step/label).
+  # 0.9.108; o DOT é a primitiva nativa de dependências (topological sort + paralelo
+  # via tmux + retomada por wave/step/label).
+  # Com a fila de merge ligada usa --dot-schedule ready: a story começa quando as
+  # dependências terminam e há vaga. Com integrate_in_flight=false o nó termina antes
+  # do merge, e ready liberaria o dependente cedo demais: nesse caso usa waves.
+  # Uma falha bloqueia só os descendentes, salvo stop_on_wave_failure=true.
   # ============================================================================
   - name: run_waves
-    description: Executa as stories em ondas via DOT nativo (tea run --from-dot)
+    description: Executa as stories por dependência via DOT nativo (tea run --from-dot)
     run: |
       import os, shutil, subprocess, sys, re
       dot_path = state.get("dot_path")
@@ -1746,7 +1857,19 @@ nodes:
              "--dot-exec", tea_bin,
              "--dot-max-parallel", str(max_parallel),
              "--dot-session", session_name]
-      if state.get("stop_on_wave_failure", True) is False:
+      # O dev roda até duas vezes. Um dev_timeout maior alarga o limite do nó (54000 s) na mesma medida.
+      extra = 2 * (int(state.get("dev_timeout") or 7200) - 7200)
+      if extra > 0:
+          cmd += ["--dot-node-timeout", str(54000 + extra)]
+      # build_waves já normalizou o valor: entrada ausente = ligado, None = desligado.
+      # Aqui, só False desliga a fila.
+      if state.get("integrate_in_flight") is False:
+          print("run_waves: integrate_in_flight=false, o nó termina antes do merge; "
+                "usando --dot-schedule waves")
+          cmd += ["--dot-schedule", "waves"]
+      else:
+          cmd += ["--dot-schedule", "ready"]
+      if not state.get("stop_on_wave_failure"):
           # Capability flag: an older CLI rejects this option instead of silently
           # falling back to legacy unsafe no-stop continuation.
           cmd += ["--dot-dependency-safe-continue"]
@@ -1762,7 +1885,7 @@ nodes:
       except subprocess.TimeoutExpired:
           # O --from-dot não propaga SIGTERM pros nós em tmux → story-cycles órfãos.
           # Matar a session limpa os nós pendentes antes de reportar o timeout.
-          subprocess.run(["tmux", "kill-session", "-t", session_name],
+          subprocess.run(["tmux", "kill-session", "-t", f"={session_name}"],
                          capture_output=True)
           print(f"run_waves: TIMEOUT após {dot_timeout}s — session tmux '{session_name}' morta.")
           return {"run_waves_results": {"rc": -1, "stdout": "", "stderr": f"timeout after {dot_timeout}s",
@@ -1805,7 +1928,8 @@ nodes:
     description: Promove uma rota as stories que falharam e tenta uma vez mais (só com auto_model)
     run: |
       import os, json, subprocess, tempfile, re
-      from the_edge_agent.bmad_epic_waves_git import branch_tip
+      from the_edge_agent.bmad_epic_waves_git import snapshot_uncommitted
+      from the_edge_agent.bmad_epic_waves_integrate import OK_STATUSES, read_receipt
 
       res = dict(state.get("run_waves_results", {}) or {})
       worktrees = state.get("worktrees", []) or []
@@ -1845,21 +1969,37 @@ nodes:
 
       lines = ['digraph escalate {', '  rankdir=TB;', '  node [shape=box];',
                '  Start [label="Start", shape=ellipse];', '  End [label="End", shape=ellipse];']
+      skipped = set()
       for i, p in enumerate(plan):
           k = p["key"]
           wt = wtmap[k]
           payload = dict(payloads.get(k) or {})
           if not payload:
               print(f"  {k}: sem payload guardado — não dá para remontar o comando, pulando.")
+              skipped.add(k)
+              continue
+          # O prepare recusou a worktree para não perder arquivos: limpar a árvore aqui
+          # apagaria justamente o que ele protegeu.
+          prepared = read_receipt(payload.get("receipts_dir"), k, "prepare")
+          if prepared and prepared.get("status") not in OK_STATUSES:
+              print(f"  {k}: a worktree não foi preparada ({prepared.get('status')}), sem nova tentativa. {prepared.get('notes') or ''}")
+              skipped.add(k)
               continue
           # Ancora a tentativa anterior antes de descartá-la. O JS ganha um worktree novo e
           # vazio a cada chamada; aqui a árvore é reusada, então "começar limpo" significa
           # jogar fora commits — e jogar fora sem deixar ref é destrutivo, não é higiene.
-          tip = branch_tip(repo, wt["branch"])
-          if tip:
+          # Os arquivos não commitados, rastreados ou não, entram em um commit só da ref.
+          try:
+              tip = snapshot_uncommitted(wt["path"], f"attempt: {k}, uncommitted files of the failed attempt")
               ref = f"refs/heads/attempt/{re.sub(r'[^A-Za-z0-9._-]+','-',k)}/{tip[:12]}"
-              subprocess.run(["git","update-ref",ref,tip], cwd=repo, capture_output=True)
-              print(f"  {k}: tentativa anterior preservada em {ref.removeprefix('refs/heads/')}")
+              saved = subprocess.run(["git","update-ref",ref,tip], cwd=repo, capture_output=True, text=True)
+              if saved.returncode != 0:
+                  raise RuntimeError(saved.stderr.strip())
+          except (OSError, RuntimeError) as exc:
+              print(f"  {k}: não consegui preservar a tentativa anterior, sem nova tentativa; worktree mantida em {wt['path']}: {exc}")
+              skipped.add(k)
+              continue
+          print(f"  {k}: tentativa anterior preservada em {ref.removeprefix('refs/heads/')}")
           subprocess.run(["git","reset","--hard",target_branch], cwd=wt["path"], capture_output=True, check=True)
           subprocess.run(["git","clean","-fd"], cwd=wt["path"], capture_output=True, check=True)
           # O reset existente inicia outra tentativa: commits herdados do target
@@ -1916,6 +2056,9 @@ nodes:
           routes[k] = p["to_tier"]
           print(f"  {k}: falhou na rota \"{p['from_tier']}\" — promovendo para \"{p['to_tier']}\" e tentando de novo.")
       lines.append('}')
+      plan = [p for p in plan if p["key"] not in skipped]
+      if not plan:
+          return {"escalations": []}
 
       dot_dir = os.path.join(tempfile.gettempdir(), "tea-epic-waves")
       os.makedirs(dot_dir, exist_ok=True)
@@ -1927,11 +2070,14 @@ nodes:
              "--dot-exec", state.get("tea_bin"),
              "--dot-max-parallel", str(int(state.get("dot_max_parallel", 4))),
              "--dot-session", session]
+      extra = 2 * (int(state.get("dev_timeout") or 7200) - 7200)
+      if extra > 0:
+          cmd += ["--dot-node-timeout", str(54000 + extra)]
       try:
           proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True,
                                 timeout=int(state.get("dot_timeout", 86400)))
       except subprocess.TimeoutExpired:
-          subprocess.run(["tmux","kill-session","-t",session], capture_output=True)
+          subprocess.run(["tmux","kill-session","-t",f"={session}"], capture_output=True)
           print("escalate_failed: TIMEOUT — session tmux morta.")
           return {"escalations": plan, "story_routes": routes}
       combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -1977,10 +2123,22 @@ nodes:
   - name: abort_lock_after_dev
     description: Sem lock DEPOIS das stories rodarem — worktrees e branches ficam intactas
     run: |
+      from the_edge_agent.bmad_epic_waves_integrate import read_receipts
       keys = [w["key"] for w in (state.get("worktrees", []) or [])]
-      print("ABORT: não consegui o lock do repo principal para integrar. "
-            f"NADA foi mergeado e as branches story/* seguem intactas: {keys}. "
-            "Rode de novo quando a invocação irmã terminar — o merge é retomável.")
+      receipts = read_receipts(state.get("receipts_dir"))
+      landed = [k for k in keys if ((receipts.get(k) or {}).get("merge") or {}).get("status")
+                in ("merged", "already_merged", "merged_status_pending")]
+      left = [k for k in keys if k not in landed]
+      print(f"ABORT: não consegui o lock do repo principal ({state.get('lock_reason') or 'motivo desconhecido'}). "
+            "O merge final, o review e o fechamento não rodaram.")
+      print(f"  Já integradas no branch alvo durante a execução: {', '.join(landed) or 'nenhuma'}")
+      print(f"  Não integradas, com branch e worktree mantidas: {', '.join(left) or 'nenhuma'}")
+      print("  Espere a outra execução terminar, ou resolva o stash se o motivo for orphan_stash.")
+      if landed:
+          print("  Antes de rodar de novo, faça o review das integradas que estão em 'review': uma nova execução "
+                "desenvolve de novo essas stories. Use a CLI do batch review com "
+                f"--base-head {state.get('run_base_head') or '<commit anterior ao primeiro merge>'} (seção 4 do guia).")
+      print("  Depois rode com o mesmo arg: a nova execução retoma as branches que têm commits.")
       return {"final_status": f"lock_{state.get('lock_reason','unknown')}", "merge_conflicts": keys}
     goto: __end__
 
@@ -2000,12 +2158,44 @@ nodes:
       merged_ok, merge_conflicts, pending_resolution = [], [], []
       merged_tips, merged_branches = {}, {}
       conflict_audit = {}
+      # merge_conflicts tem TODA story não integrada: verify_epic e mark_done dependem disso.
+      # O motivo de cada uma fica aqui, para o relatório separar falha, bloqueio e conflito.
+      unmerged_reasons = {}
       if not worktrees:
           print("merge_worktrees: nenhuma worktree — nada a mergear (dry_run ou 0 stories).")
           return {"merged_ok": [], "merged_tips": {}, "merged_branches": {},
                   "merge_conflicts": [], "pending_resolution": [], "post_merge_head": ""}
       # Receitas do merge in-flight: quem já integrou na fila não passa por aqui de novo.
       receipts = read_receipts(state.get("receipts_dir"))
+      waves_result = state.get("run_waves_results", {}) or {}
+
+      def _keep(k, kind, reason):
+          merge_conflicts.append(k)
+          unmerged_reasons[k] = {"kind": kind, "reason": reason}
+
+      def _keep_unfinished(k):
+          """Registra uma story cujo ciclo não terminou com sucesso; False se terminou."""
+          rec = receipts.get(k) or {}
+          # Um recibo de estágio "merge" só existe se o story-cycle saiu 0 (o `&&` da
+          # fila), então ele prova o ciclo tão bem quanto o "Completed:" do DOT, e
+          # sobrevive ao caso em que o nó falhou justamente NO merge (conflito).
+          if not waves_result.get("skipped") and (k in (waves_result.get("succeeded") or []) or rec.get("merge")):
+              return False
+          if k in (waves_result.get("dependency_blocked") or []):
+              print(f"  {k}: bloqueada, uma dependência falhou; não executada.")
+              _keep(k, "blocked", "uma dependência falhou; a story não rodou")
+              return True
+          prepared = rec.get("prepare") or {}
+          if not prepared and waves_result.get("rc", 0) != -1 and k not in (waves_result.get("failed") or []):
+              # O DOT nomeia cada nó que falhou. Sem falha e sem recibo, o nó não rodou.
+              print(f"  {k}: não começou nesta execução.")
+              _keep(k, "not_started", "a story não começou nesta execução")
+              return True
+          refused = prepared.get("status") not in (None, "prepared", "resumed")
+          reason = f"{prepared['status']}: {prepared.get('notes') or ''}" if refused else "o ciclo da story não terminou com sucesso"
+          print(f"  {k}: falhou ({reason}); worktree e branch mantidas.")
+          _keep(k, "failed", reason)
+          return True
 
       def _sweep():
         cur = subprocess.run(["git","rev-parse","--abbrev-ref","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
@@ -2038,27 +2228,22 @@ nodes:
         if dirty:
             keys = [w["key"] for w in pending_wts]
             print(f"merge_worktrees: FAIL-CLOSED — repo principal sujo; worktrees e branches mantidas: {keys}")
+            for k in keys:
+                if not _keep_unfinished(k):
+                    _keep(k, "not_merged", "o repositório principal tem arquivos não commitados")
             return {"merged_ok": merged_ok, "merged_tips": merged_tips,
-                    "merged_branches": merged_branches, "merge_conflicts": keys,
+                    "merged_branches": merged_branches, "merge_conflicts": merge_conflicts,
+                    "unmerged_reasons": unmerged_reasons,
                     "pending_resolution": [], "post_merge_head": head_now}
         for w in pending_wts:
           k, branch, path = w["key"], w["branch"], w["path"]
-          res = state.get("run_waves_results", {}) or {}
-          succ = res.get("succeeded") or []
-          rec = (receipts.get(k) or {}).get("merge") or {}
-          # Um recibo de estágio "merge" só existe se o story-cycle saiu 0 (o `&&` da
-          # fila), então ele prova o ciclo tão bem quanto o "Completed:" do DOT — e
-          # sobrevive ao caso em que o nó falhou justamente NO merge (conflito).
-          cycle_ok = (k in succ) or bool(rec)
-          if res.get("skipped") or not cycle_ok:
-              print(f"  {k}: NÃO comprovada como succeeded no DOT — worktree e branch mantidas.")
-              merge_conflicts.append(k)
+          if _keep_unfinished(k):
               continue
           contributes, tip = branch_has_unmerged_commits(repo, branch)
           if not contributes:
               reason = "branch ausente" if not tip else "branch sem commits próprios além do HEAD alvo"
               print(f"  {k}: NÃO integrada — {reason}; worktree e branch mantidas.")
-              merge_conflicts.append(k)
+              _keep(k, "failed", reason)
               continue
           pre_merge_head = subprocess.run(["git","rev-parse","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
           r = subprocess.run(["git","merge","--no-ff", branch, "-m", f"merge: story {k} (bmad-epic-waves)"],
@@ -2072,7 +2257,7 @@ nodes:
           elif r.returncode == 0:
               reset = subprocess.run(["git","reset","--hard",pre_merge_head], cwd=repo, capture_output=True, text=True)
               print(f"  {k}: merge zero sem ancestralidade; rollback rc={reset.returncode}, worktree/branch mantidas.")
-              merge_conflicts.append(k)
+              _keep(k, "not_merged", "o merge não tornou a story alcançável e foi desfeito")
           else:
               conflicts = subprocess.run(["git","diff","--name-only","--diff-filter=U"], cwd=repo, capture_output=True, text=True).stdout.strip()
               files = [f for f in conflicts.splitlines() if f.strip()]
@@ -2093,21 +2278,37 @@ nodes:
                   print(f"  {k}: CONFLITO add/add puro ({len(files)} arq, {verdict['reason']}) → pending_resolution; branch mantida.")
                   subprocess.run(["git","worktree","remove","--force",path], cwd=repo, capture_output=True)
               else:
-                  merge_conflicts.append(k)
                   why = verdict["reason"] if auto_resolve else "auto_resolve_conflicts=false"
+                  _keep(k, "conflict", f"{', '.join(files) or 'git merge falhou: ' + r.stderr.strip()[:200]} ({why})")
                   print(f"  {k}: CONFLITO NÃO auto-resolvível ({why}) — decisão humana. Worktree/branch mantidas. stderr: {r.stderr.strip()[:200]}")
         post_merge_head = subprocess.run(["git","rev-parse","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
-        print(f"merge_worktrees: {len(merged_ok)} merged, {len(merge_conflicts)} falha/conflito(N1), {len(pending_resolution)} pending(N2). post_merge_head={post_merge_head[:8]}")
+        kinds = [r["kind"] for r in unmerged_reasons.values()]
+        print(f"merge_worktrees: {len(merged_ok)} merged, {kinds.count('failed')} com falha, {kinds.count('blocked')} bloqueadas, "
+              f"{kinds.count('conflict')} em conflito(N1), {kinds.count('not_merged')} sem merge por outro motivo, {kinds.count('not_started')} sem começar, "
+              f"{len(pending_resolution)} pending(N2). post_merge_head={post_merge_head[:8]}")
         return {"merged_ok": merged_ok, "merged_tips": merged_tips,
                 "merged_branches": merged_branches, "merge_conflicts": merge_conflicts,
                 "pending_resolution": pending_resolution, "post_merge_head": post_merge_head,
-                "conflict_audit": conflict_audit}
+                "conflict_audit": conflict_audit, "unmerged_reasons": unmerged_reasons}
 
       # O lock cross-run já está na mão desde o nó integrate_lock e continua até o
       # summary — o sweeper não toma lock nenhum aqui, senão seriam duas filas.
       return _sweep()
     goto:
-      - if: "state.get('pending_resolution')"
+      # Conta os itens: a condição vira texto, e uma lista vazia ("[]") conta como verdadeira.
+      - if: "(state.get('pending_resolution') or []) | length > 0"
+        to: prep_resolution
+      - to: migration_dag
+
+  - name: prep_resolution
+    description: Só libera o agente de conflitos, que tem permissão de escrita, quando há conflito pendente
+    run: |
+      pending = state.get("pending_resolution") or []
+      if not pending:
+          print("prep_resolution: nada pendente, nenhum agente iniciado.")
+      return {"_resolve_conflicts": bool(pending)}
+    goto:
+      - if: "state.get('_resolve_conflicts')"
         to: resolve_conflicts
       - to: migration_dag
 
@@ -2159,14 +2360,21 @@ nodes:
   # ============================================================================
   # VERIFY RESOLUTION (Nível 2) — gate de segurança determinístico. Se o LLM
   # deixou marcadores (FAILED) ou a suíte ficou vermelha, fail-closed:
-  # git reset --hard post_merge_head (preserva os merged_ok originais do
-  # merge_worktrees) + pendentes viram merge_conflicts.
+  # git reset --keep post_merge_head (preserva os merged_ok originais do
+  # merge_worktrees) + pendentes viram merge_conflicts. Se o git recusar o reset
+  # porque há edições não commitadas nos mesmos arquivos, nada é descartado: a
+  # execução vai direto ao summary, sem review, sem status e sem fechamento.
   # ============================================================================
   - name: verify_resolution
     description: Gate Nível 2 — ancestralidade, marcadores, suíte e rollback recuperável
     run: |
       import os, re, subprocess
-      from the_edge_agent.bmad_epic_waves_git import branch_tip, preserve_resolution_head, reconcile_merged_keys
+      from the_edge_agent.bmad_epic_waves_git import (
+          _safe_ref_component, branch_tip, preserve_resolution_head, reconcile_merged_keys, snapshot_uncommitted,
+      )
+      if not state.get("pending_resolution"):
+          print("verify_resolution: nada pendente, nenhuma suíte e nenhum rollback.")
+          return {}
       repo = os.path.realpath(state.get("repo_path", "."))
       text = state.get("resolution_output", {})
       text = text.get("content", "") if isinstance(text, dict) else (str(text) if text else "")
@@ -2185,29 +2393,68 @@ nodes:
       merged_tips = dict(state.get("merged_tips", {}) or {})
       merged_branches = dict(state.get("merged_branches", {}) or {})
       merge_conflicts = list(state.get("merge_conflicts", []) or [])
+      unmerged_reasons = dict(state.get("unmerged_reasons", {}) or {})
+
+      def closed(reason, recovery, note=""):
+          for key in pending_keys:
+              if key not in merge_conflicts: merge_conflicts.append(key)
+              unmerged_reasons[key] = {"kind": "conflict", "reason": f"resolução automática recusada: {reason}"}
+          if note:
+              print(f"verify_resolution: {note}")
+          return {"merged_ok": merged_ok, "merged_tips": merged_tips,
+                  "merged_branches": merged_branches, "merge_conflicts": merge_conflicts,
+                  "unmerged_reasons": unmerged_reasons, "resolution_recovery": recovery,
+                  "rollback_ok": not note, "rollback_note": note}
 
       def fail_closed(reason):
           before = branch_tip(repo, "HEAD")
           recovery = preserve_resolution_head(repo, state.get("epic_key", "epic"), pending_keys)
           needs_anchor = bool(before and post_merge_head and before != post_merge_head)
+          def git(*args):
+              return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+
+          def refused(why):
+              edited = git("diff", "--name-only", "HEAD").stdout.split("\n")
+              return closed(reason, recovery, (
+                  f"rollback recusado, nada foi descartado: {why.strip()}\n"
+                  "  O branch alvo ainda tem a resolução de conflito que não passou na verificação.\n"
+                  f"  Arquivos com edições não commitadas: {', '.join(f for f in edited if f) or 'nenhum'}\n"
+                  "  1. Copie as suas edições para fora do repositório e desfaça-as nele.\n"
+                  "  2. Se houver um merge ou um cherry-pick aberto, encerre com: git merge --abort ou git cherry-pick --abort.\n"
+                  "     Para um arquivo em conflito sem nenhum deles: git restore --source=HEAD --staged --worktree <arquivo>\n"
+                  f"  3. Execute: git reset --keep {post_merge_head or '<HEAD anterior à resolução>'}\n"
+                  "  4. Traga as suas edições de volta."))
+
           if needs_anchor and set(recovery) != set(pending_keys):
-              for key in pending_keys:
-                  if key not in merge_conflicts: merge_conflicts.append(key)
-              print(f"verify_resolution: CRÍTICO — refs de recuperação incompletas; reset recusado: {recovery}")
-              return {"merged_ok": merged_ok, "merged_tips": merged_tips,
-                      "merged_branches": merged_branches, "merge_conflicts": merge_conflicts,
-                      "resolution_recovery": recovery, "rollback_ok": False}
-          if d:
-              subprocess.run(["git","merge","--abort"], cwd=repo, capture_output=True)
-          reset = subprocess.run(["git","reset","--hard",post_merge_head], cwd=repo, capture_output=True, text=True) if post_merge_head else None
-          after = branch_tip(repo, "HEAD")
-          rollback_ok = bool(post_merge_head and reset and reset.returncode == 0 and after == post_merge_head)
-          for key in pending_keys:
-              if key not in merge_conflicts: merge_conflicts.append(key)
-          print(f"verify_resolution: {reason} → fail-closed rollback_ok={rollback_ok}; recovery={recovery}")
-          return {"merged_ok": merged_ok, "merged_tips": merged_tips,
-                  "merged_branches": merged_branches, "merge_conflicts": merge_conflicts,
-                  "resolution_recovery": recovery, "rollback_ok": rollback_ok}
+              return refused(f"refs de recuperação incompletas: {recovery}")
+          if git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+              # `merge --abort` descarta o que está no índice, e isso pode incluir uma edição do usuário.
+              try:
+                  saved = snapshot_uncommitted(repo, "recovery: uncommitted files before the merge abort")
+              except (OSError, RuntimeError) as exc:
+                  return refused(f"não consegui guardar os arquivos do merge aberto: {exc}")
+              if saved != before:
+                  ref = f"recovery/{_safe_ref_component(state.get('epic_key', 'epic'))}/uncommitted/{saved[:12]}"
+                  anchored = git("update-ref", f"refs/heads/{ref}", saved)
+                  if anchored.returncode != 0:
+                      return refused(anchored.stderr)
+                  print(f"verify_resolution: arquivos do merge aberto guardados em {ref}")
+              abort = git("merge", "--abort")
+              if abort.returncode != 0:
+                  return refused(abort.stderr)
+          # Um cherry-pick ou um merge --squash deixa conflito sem MERGE_HEAD.
+          unmerged = git("diff", "--name-only", "--diff-filter=U")
+          if unmerged.returncode != 0 or unmerged.stdout.strip():
+              return refused(f"arquivos em conflito sem um merge aberto: {', '.join(unmerged.stdout.split())}")
+          if not post_merge_head:
+              return refused("não há registro do HEAD anterior à resolução")
+          if before != post_merge_head:
+              # --keep recusa, sem mudar nada, quando o reset apagaria uma edição não commitada.
+              reset = git("reset", "--keep", post_merge_head)
+              if reset.returncode != 0 or branch_tip(repo, "HEAD") != post_merge_head:
+                  return refused(reset.stderr)
+          print(f"verify_resolution: {reason} → fail-closed, rollback feito; recovery={recovery}")
+          return closed(reason, recovery)
 
       if d or committed_markers or failed:
           return fail_closed("GATE 1 FALHOU")
@@ -2239,6 +2486,9 @@ nodes:
               "merged_branches": merged_branches, "merge_conflicts": merge_conflicts,
               "resolution_recovery": {}, "rollback_ok": True}
     goto:
+      # Rollback recusado: qualquer commit a mais tornaria a instrução de reset destrutiva.
+      - if: "state.get('rollback_ok') == false"
+        to: summary
       - to: migration_dag
 
   # ============================================================================
@@ -2364,7 +2614,7 @@ nodes:
 
       return _mark()
     goto:
-      - if: "state.get('review_mode') == 'batch_end' and state.get('marked_review')"
+      - if: "state.get('review_mode') == 'batch_end' and (state.get('marked_review') or []) | length > 0"
         to: batch_review
       - to: verify_epic
 
@@ -2406,6 +2656,9 @@ nodes:
       max_rounds = int(state.get("batch_review_max_rounds", 2))
       raw_autofix = state.get("batch_review_auto_fix")
       auto_fix = (max_rounds >= 2) if raw_autofix is None else bool(raw_autofix)
+      from the_edge_agent.bmad_epic_waves_policy import parse_flag
+      integration_pass = parse_flag(
+          state.get("batch_review_integration_pass"), True, "batch_review_integration_pass")
       timeout_s = int(state.get("batch_review_timeout", 1800))
 
       pools, fallbacks = resolve_review_providers(
@@ -2419,9 +2672,8 @@ nodes:
           max_parallel=max_parallel,
           timeout=timeout_s,
       )
+      # Vazio: execute_batch_review calcula o mesmo diretório padrão do build_waves.
       out_dir = str(state.get("batch_review_output_dir") or "").strip()
-      if not out_dir and state.get("receipts_dir"):
-          out_dir = os.path.join(state["receipts_dir"], "batch-review")
 
       raw_fix_h = state.get("batch_review_fix_harness")
       raw_fix_cmd = state.get("batch_review_fix_harness_command") or (
@@ -2453,12 +2705,14 @@ nodes:
           max_parallel=max_parallel,
           max_rounds=max_rounds,
           auto_fix=auto_fix,
-          defer_tests=bool(state.get("defer_tests", False)),
+          defer_tests=parse_flag(state.get("defer_tests"), False, "defer_tests"),
           test_command=state.get("test_command", ""),
+          test_timeout=int(state.get("suite_timeout") or 1800),
           communication_language=state.get("communication_language", "Português"),
           extra_rules=str(state.get("batch_review_extra_rules") or ""),
           promote_approved=True,
           lock_owner=state.get("lock_owner") or "",
+          integration_pass=integration_pass,
       )
 
       res = execute_batch_review(cfg, epic_key=state.get("epic_key", "epic"))
@@ -2488,18 +2742,23 @@ nodes:
     description: Confere all_done no sprint-status e roda a suíte (porta verifyPrompt)
     run: |
       import os, re, subprocess, yaml
+      from the_edge_agent.bmad_epic_waves_closure import closure_inputs, compute_epic_closure, epic_story_statuses
       repo = state.get("repo_path", ".")
       ss_full = os.path.join(repo, state.get("sprint_status_path", "_bmad-output/implementation-artifacts/sprint-status.yaml"))
       epic_num, epic_key = state.get("epic_num",""), state.get("epic_key","")
+      epic_nums = list(state.get("epic_nums") or [])
+      dev_status = {}
       done = total = 0
       multi = state.get("multi_epic", False)
       cand_keys = {c["key"] for c in state.get("candidates", [])}
       if os.path.isfile(ss_full):
           ss = yaml.safe_load(open(ss_full)) or {}
-          for key, val in (ss.get("development_status", {}) or {}).items():
+          dev_status = ss.get("development_status", {}) or {}
+          # No multi-épico, conta todas as stories de cada épico, inclusive as de fora deste run.
+          multi_keys = {k for n in epic_nums for k in epic_story_statuses(dev_status, n)} if multi else set()
+          for key, val in dev_status.items():
               if multi:
-                  # no multi-épico, conta só as stories candidatas deste run
-                  if key not in cand_keys: continue
+                  if key not in multi_keys: continue
               else:
                   if not re.match(rf'^{epic_num}-', key): continue
                   if key in (epic_key, f"{epic_key}-retrospective"): continue
@@ -2532,7 +2791,7 @@ nodes:
               # no meio da execução tornaria este verde a medição de outra árvore.
               before_suite = subprocess.run(["git","rev-parse","HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
               try:
-                  r = subprocess.run(tc, shell=True, cwd=repo, capture_output=True, text=True, timeout=1800)
+                  r = subprocess.run(tc, shell=True, cwd=repo, capture_output=True, text=True, timeout=int(state.get("suite_timeout") or 1800))
                   suite_green = r.returncode == 0
                   if not suite_green:
                       print(f"Suíte NÃO verde:\n{r.stdout[-800:]}\n{r.stderr[-800:]}")
@@ -2570,31 +2829,57 @@ nodes:
       integrated = set(state.get("marked_done", []) or []) | set(pending_review)
       incomplete_keys = sorted(set(cand_keys) - integrated)
       incomplete_keys = sorted(set(incomplete_keys) | set(merge_conflicts))
-      all_done = total > 0 and done == total and not incomplete_keys and suite_green
+      # No multi-épico, um review final interrompido (fail-closed) não deixa nenhum épico fechar.
+      br = state.get("batch_review_result") or {}
+      halt = str(br.get("halt_reason") or "") if multi and br.get("ran") else ""
+      all_done = total > 0 and done == total and not incomplete_keys and suite_green and not halt
       if pending_review:
           print(f"⚠️  {len(pending_review)} story(ies) integradas SEM aprovação, aguardando seu review: {pending_review}")
       if all_done:
           for branch in (state.get("merged_branches", {}) or {}).values():
               subprocess.run(["git","branch","-D",branch], cwd=repo, capture_output=True)
       print(f"Verify: {done}/{total} done, suite_green={suite_green}, cobre_o_epico={suite_covers}, incomplete={incomplete_keys}, pending_review={pending_review}, all_done={all_done}")
+      closed_epics, open_epics, inputs = [], {}, {}
+      closure_note = f"review final interrompido: {halt}" if halt else ""
+      if multi:
+          facts = {"unintegrated": set(incomplete_keys), "suite_green": suite_green, "review_halted": bool(halt)}
+          closure = compute_epic_closure(dev_status, epic_nums, **facts)
+          inputs = closure_inputs(dev_status, **facts)
+          closed_epics = list(closure.closed)
+          open_epics = {k: list(v) for k, v in closure.pending.items()}
+          print(f"Épicos: completos={closed_epics}, já fechados={list(closure.already_closed)}, abertos={open_epics}")
+          if closure_note:
+              print(f"Nenhum épico fecha: {closure_note}")
+          for epic in closure.already_closed:
+              late = [k for k, s in epic_story_statuses(dev_status, epic.removeprefix("epic-")).items() if s != "done"]
+              if late:
+                  print(f"⚠️  {epic} já está fechado, mas tem stories que não estão done: {', '.join(late)}")
       return {"all_done": all_done, "done_count": done, "total_count": total,
+              "closed_epics": closed_epics, "open_epics": open_epics,
+              "closure_inputs": inputs, "closure_note": closure_note,
               "suite_green": suite_green, "incomplete_keys": incomplete_keys,
               "marked_review": pending_review,
               "suite_covers_the_epic": bool(suite_covers) if suite_covers is not None else True,
               "suite_that_covers": suite_that_covers}
 
   # ============================================================================
-  # RETRO — condicional (porta retroPrompt, com flip do epic-N)
+  # RETRO, condicional (porta retroPrompt). Com um épico, o agente escreve o documento e
+  # faz o flip. Com vários, escreve um documento geral e close_epics faz o flip.
   # ============================================================================
   - name: decide_retro
     description: Decide se dispara retrospective + flip
     run: |
       run_retro = (state.get("run_retrospective", True)
-                   and state.get("all_done", False)
+                   and bool(state.get("closed_epics") if state.get("multi_epic") else state.get("all_done", False))
                    and not state.get("only_wave")
-                   and not state.get("dry_run")
-                   and not state.get("multi_epic", False))  # retro é per-épico; multi pula
+                   and not state.get("dry_run"))
       print(f"Retrospective: {'vai rodar' if run_retro else 'pulada'}")
+      if run_retro and state.get("multi_epic"):
+          from the_edge_agent.bmad_epic_waves_closure import retro_document_path
+          path = retro_document_path(state.get("repo_path", "."), state.get("implementation_artifacts_dir") or "", state.get("epic_key") or "epics")
+          from the_edge_agent.bmad_epic_waves_git import branch_tip
+          return {"_run_retro": True, "retro_document_path": path,
+                  "retro_base_head": branch_tip(state.get("repo_path", "."), "HEAD")}
       return {"_run_retro": run_retro}
     goto:
       - if: "state.get('_run_retro')"
@@ -2602,7 +2887,7 @@ nodes:
       - to: summary
 
   - name: retro_run
-    description: Escreve a retro, flippa epic-N para done, 2 commits separados (porta retroPrompt)
+    description: Escreve a retro e, com um só épico, flippa epic-N para done em outro commit (porta retroPrompt)
     uses: llm.call
     with:
       provider: shell
@@ -2614,12 +2899,19 @@ nodes:
       messages:
         - role: user
           content: |
-            Você é um sub-agente sem contexto prévio, no repo real em {{ state.repo_path }}. Todas as stories do {{ state.epic_key }} ("{{ state.epic_label }}") estão "done" em `{{ state.sprint_status_path }}` e já foram mergeadas em `{{ state.target_branch }}`. Comunique-se em {{ state.communication_language }}; doc em {{ state.document_output_language }}. Usuário: {{ state.user_name }}.
+            {% if state.multi_epic %}Você é um sub-agente sem contexto prévio, no repo real em {{ state.repo_path }}. Esta execução trabalhou em vários épicos no branch `{{ state.target_branch }}`. Escreva **um** documento de retrospectiva sobre a execução inteira. Comunique-se em {{ state.communication_language }}; doc em {{ state.document_output_language }}. Usuário: {{ state.user_name }}.
+
+            **Épicos, calculados em código a partir de `{{ state.sprint_status_path }}`** (não recalcule nem corrija esta lista):
+            - Completos: `{{ state.closed_epics | join('`, `') }}`
+            {% for epic, stories in state.open_epics.items() %}- Aberto: `{{ epic }}`, {% if stories %}stories pendentes: `{{ stories | join('`, `') }}`{% else %}sem story no arquivo{% endif %}
+            {% endfor %}
+            **STEP 0: NÃO DUPLIQUE.** Procure um documento desta execução (`*{{ state.epic_key }}*retro*` em `{{ state.implementation_artifacts_dir }}/`). Se ele já existe, está commitado e cobre os mesmos épicos completos, não escreva nem commite nada: só imprima a linha final com o path dele.
+            {% else %}Você é um sub-agente sem contexto prévio, no repo real em {{ state.repo_path }}. Todas as stories do {{ state.epic_key }} ("{{ state.epic_label }}") estão "done" em `{{ state.sprint_status_path }}` e já foram mergeadas em `{{ state.target_branch }}`. Comunique-se em {{ state.communication_language }}; doc em {{ state.document_output_language }}. Usuário: {{ state.user_name }}.
 
             **STEP 0 — NÃO DUPLIQUE.** Antes de tudo, procure retro existente (`*{{ state.epic_key }}*retro*` em `{{ state.implementation_artifacts_dir }}/`) e confira se `development_status["{{ state.epic_key }}"]` já é "done".
             - Se AMBOS já existem: **não escreva nem commita nada.** Retorne ok=true, epicFlipped=false, e explique que já estava fechado.
             - Se só um existe: faça **só a parte faltante**.
-
+            {% endif %}
             Siga o espírito de `{{ state.skills_dir }}/bmad-retrospective/SKILL.md`, modo não-interativo (sem "party mode", sem perguntas).
 
             **ANTES DE ESCREVER, REÚNA EVIDÊNCIA:**
@@ -2650,7 +2942,15 @@ nodes:
 
             **Não adoce.** Se entregou menos que prometido, se um AC foi contornado, se a cobertura é cega — escreva.
 
-            **Ao terminar, faça DOIS commits separados** (`git add <arquivo>` por nome, **nunca** `git add -A`/`.`):
+            {% if state.multi_epic %}**Este documento cobre vários épicos.** Inclua também:
+            - Uma seção curta por épico, completo ou aberto.
+            - As pendências de cada épico aberto, com as stories listadas acima.
+
+            **Ao terminar, faça UM commit, só com o documento** (`git add <arquivo>` por nome, **nunca** `git add -A`/`.`). Grave exatamente em `{{ state.retro_document_path }}`. Mensagem: `docs({{ state.epic_key }}): retrospective`.
+
+            **NÃO altere `{{ state.sprint_status_path }}`.** O workflow atualiza os status depois de conferir o documento commitado.
+
+            Imprima `RETRO_DONE: <path>` ao final, com o path relativo ao repo.{% else %}**Ao terminar, faça DOIS commits separados** (`git add <arquivo>` por nome, **nunca** `git add -A`/`.`):
             1. O documento de retro, em `{{ state.implementation_artifacts_dir }}/` com o mesmo padrão de nome das anteriores. Mensagem: `docs({{ state.epic_key }}): retrospective`.
             {% if state.flip_epic_status %}2. **FLIP de status** em `{{ state.sprint_status_path }}`:
                - `development_status["{{ state.epic_key }}"] = "done"` (hoje está in-progress/backlog).
@@ -2660,12 +2960,60 @@ nodes:
                - Commit só esse arquivo (`git add <path>`, nunca -A): mensagem `chore(sprint): {{ state.epic_key }} -> done + retrospective`.
             {% else %}2. **NÃO toque o status do épico** (flipEpicStatus=false). Reporte epicFlipped=false.{% endif %}
 
-            Imprima `RETRO_DONE: <path>` e `EPIC_FLIPPED: true|false` ao final.
+            Imprima `RETRO_DONE: <path>` e `EPIC_FLIPPED: true|false` ao final.{% endif %}
     output: retro_output
+
+  - name: close_epics
+    description: No multi-épico, confere o documento commitado e grava done só nos épicos calculados
+    run: |
+      from the_edge_agent.bmad_epic_waves_closure import (
+          flip_epics_done, next_run_arg, recheck_epic_closure, resolve_retro_document,
+      )
+      from the_edge_agent.bmad_epic_waves_git import heartbeat_main_repo_lock
+      if not state.get("multi_epic"):
+          return {"epics_flipped": []}  # com um só épico, o flip é do retro_run
+      repo = state.get("repo_path", ".")
+      if state.get("lock_owner"): heartbeat_main_repo_lock(repo, state["lock_owner"])
+      out = state.get("retro_output", {})
+      text = out.get("content", "") if isinstance(out, dict) else (str(out) if out else "")
+      closed = list(state.get("closed_epics") or [])
+      ss_rel = state.get("sprint_status_path", "_bmad-output/implementation-artifacts/sprint-status.yaml")
+
+      def _refuse(reason, first=""):
+          arg = next_run_arg([*closed, *(state.get("open_epics") or {})])
+          hint = f". {first}" if first else ""
+          if arg:
+              hint += f'{" " if first else ". "}Na próxima execução, use arg: "{arg}" ("all" pula épicos sem story candidata)'
+          print(f"close_epics: nenhum épico fechado: {reason}{hint}")
+          return {"epics_flipped": [], "closure_note": reason + hint}
+
+      # O agente rodou por muito tempo: confere os status de novo antes de qualquer decisão.
+      closable, problems = recheck_epic_closure(repo, ss_rel, state.get("epic_nums") or [], closed, state.get("closure_inputs"))
+      if problems:
+          return _refuse(
+              "status alterado ou ilegível desde o cálculo: " + "; ".join(problems),
+              first=f"Antes, confira ou reverta em {ss_rel} o que está listado.")
+      document, reason = resolve_retro_document(
+          repo, text, sprint_status_rel=ss_rel, artifacts_dir=state.get("implementation_artifacts_dir") or "",
+          epic_key=state.get("epic_key") or "epics", since=state.get("retro_base_head") or "")
+      if not document:
+          return _refuse(reason)
+      if not state.get("flip_epic_status", True):
+          print(f"close_epics: flip_epic_status=false, status dos épicos mantido. Documento: {document}")
+          return {"epics_flipped": []}
+      flipped, error = flip_epics_done(repo, ss_rel, closable, document)
+      if error:
+          return _refuse(error)
+      print(f"close_epics: fechados={flipped}, documento={document}")
+      no_key = [k for k in closed if k not in flipped]
+      if no_key:
+          print(f"close_epics: sem chave em {ss_rel}, não fechados: {no_key}")
+      return {"epics_flipped": flipped}
 
   - name: summary
     description: Relatório final do épico
     run: |
+      from the_edge_agent.bmad_epic_waves_closure import halted_review_steps, next_run_arg
       from the_edge_agent.bmad_epic_waves_git import release_main_repo_lock
       # Solta o lock ANTES de imprimir: uma invocação irmã esperando não deve ficar presa
       # atrás da formatação de um relatório.
@@ -2678,9 +3026,16 @@ nodes:
           suite = "VERDE mas NÃO cobre o épico"
       retro = "rodou" if state.get("_run_retro") else "pulada"
       incomplete = ", ".join(state.get("incomplete_keys", []) or []) or "nenhuma"
+      # No multi-épico, close_epics pode recusar o fechamento depois do cálculo de all_done.
+      unclosed = bool(state.get("multi_epic") and state.get("_run_retro") and (
+          state.get("closure_note")
+          or (state.get("flip_epic_status", True)
+              and set(state.get("closed_epics") or []) - set(state.get("epics_flipped") or []))))
+      completed = bool(state.get("all_done")) and not unclosed
+      title = "BMAD EPIC-WAVES: " + ("ÉPICO CONCLUÍDO" if completed else "EXECUÇÃO INCOMPLETA")
       print(f"""
       ╔════════════════════════════════════════════════════════════╗
-      ║         BMAD EPIC-WAVES — ÉPICO CONCLUÍDO                  ║
+      ║         {title:<51}║
       ╠════════════════════════════════════════════════════════════╣
       ║ Épico: {state.get('epic_key','?'):<53} ║
       ║ Label: {state.get('epic_label','?'):<53} ║
@@ -2691,6 +3046,42 @@ nodes:
       ╚════════════════════════════════════════════════════════════╝
       """)
       print(f"Stories não integradas: {incomplete}")
+      reasons = state.get("unmerged_reasons") or {}
+      cross_epic = set(state.get("blocked_stories") or [])  # têm uma lista própria abaixo
+      groups = {}
+      for key in dict.fromkeys([*(state.get("incomplete_keys") or []), *reasons]):
+          if key in cross_epic and key not in reasons:
+              continue
+          why = reasons.get(key) or {"kind": "other", "reason": "sem prova de execução ou de integração nesta rodada"}
+          groups.setdefault(why["kind"], []).append(f"  {key}: {why['reason']}")
+      for kind, label in (("failed", "Stories que falharam"),
+                          ("blocked", "Stories bloqueadas por uma dependência que falhou"),
+                          ("not_started", "Stories que não começaram"),
+                          ("conflict", "Conflitos de merge"),
+                          ("not_merged", "Stories prontas, mas sem merge"),
+                          ("other", "Outras stories não integradas")):
+          if groups.get(kind):
+              print(f"{label}:\n" + "\n".join(groups[kind]))
+      if state.get("rollback_note"):
+          print(f"⚠️  Conflitos: {state['rollback_note']}")
+          print(f"  Integradas antes disso: {', '.join(state.get('merged_ok') or []) or 'nenhuma'}. "
+                "O status final, o review e o fechamento delas não rodaram.")
+          print("  Depois do reset, faça o review das que estão em 'review' com a CLI do batch review e "
+                f"--base-head {state.get('run_base_head') or '<commit anterior ao primeiro merge>'} (seção 4 do guia). "
+                "Uma nova execução desenvolve de novo uma story em 'review'.")
+      arg = next_run = ""
+      if state.get("multi_epic"):
+          flipped = state.get("epics_flipped") or []
+          not_flipped = [k for k in state.get("closed_epics") or [] if k not in flipped]
+          print(f"Épicos fechados: {', '.join(flipped) or 'nenhum'}")
+          if not_flipped:
+              print(f"Épicos completos sem fechamento: {', '.join(not_flipped)}")
+          for epic, keys in (state.get("open_epics") or {}).items():
+              print(f"Épico aberto: {epic}: {', '.join(keys) or 'nenhuma story pendente (suíte não verde, review final interrompido ou épico sem stories)'}")
+          if state.get("closure_note"):
+              print(f"Fechamento não realizado: {state['closure_note']}")
+          arg = next_run_arg([*not_flipped, *(state.get("open_epics") or {})])
+          next_run = f'  Depois disso, na próxima execução use arg: "{arg}" ("all" pula épicos sem story candidata).' if arg else ""
       br = state.get("batch_review_result") or {}
       if br.get("ran"):
           print(
@@ -2707,17 +3098,18 @@ nodes:
           if state.get("batch_review_report_path"):
               print(f"  Relatório consolidado: {state['batch_review_report_path']}")
       pending_review = state.get("marked_review", []) or []
-      if pending_review:
-          if br.get("ran"):
+      if br.get("ran") and (br.get("halt_reason") or pending_review):
+          if pending_review:
               print(f"Pendentes após batch review (status 'review'): {', '.join(pending_review)}")
-              print(f"  Veja os achados em {state.get('batch_review_report_path') or '(relatório do batch review)'}. "
-                    "Resolva e flippe para 'done' — só então o épico fecha e a retrospective roda.")
-          else:
-              print(f"Pendentes do SEU review ({state.get('review_handoff','manual')}, "
-                    f"{state.get('review_cycles', state.get('max_review_cycles', 3))} ciclo(s) automáticos): "
-                    f"{', '.join(pending_review)}")
-              print("  Integradas no branch alvo e marcadas 'review' no sprint-status. "
-                    "Feche o review na mão e flippe para 'done' — só então o épico fecha e a retrospective roda.")
+          print(halted_review_steps(br, state.get("batch_review_report_path") or "", arg))
+      elif pending_review:
+          print(f"Pendentes do SEU review ({state.get('review_handoff','manual')}, "
+                f"{state.get('review_cycles', state.get('max_review_cycles', 3))} ciclo(s) automáticos): "
+                f"{', '.join(pending_review)}")
+          print("  Integradas no branch alvo e marcadas 'review' no sprint-status. "
+                "Feche o review na mão e flippe para 'done' — só então o épico fecha e a retrospective roda.")
+          if next_run:
+              print(next_run)
       blocked = state.get("blocked_stories", []) or []
       if blocked:
           print(f"Bloqueadas por dependência cross-épico (nenhum agente gasto): {', '.join(blocked)}")
@@ -2734,7 +3126,7 @@ nodes:
           print(f"DAG de migrations: múltiplas folhas — {'resolvidas' if mf.get('resolved') else 'NÃO resolvidas, revisão humana'}")
       if state.get("suite_that_covers"):
           print(f"Cobertura da suíte: {state.get('suite_that_covers')}")
-      final = "completed" if state.get("all_done") else "incomplete"
+      final = "completed" if completed else "incomplete"
       return {"final_status": final, "epic": state.get("epic_key"), "lock_owner": ""}
 
 # Só os nós SEM `goto` aparecem aqui: `goto` tem precedência sobre esta seção, e declarar
@@ -2755,6 +3147,8 @@ edges:
   - from: verify_epic
     to: decide_retro
   - from: retro_run
+    to: close_epics
+  - from: close_epics
     to: summary
   - from: summary
     to: __end__

@@ -66,6 +66,8 @@ parts:
         title: Human-in-the-Loop
       - file: guides/bmad-epic-waves-batch-review
         title: BMAD Epic Waves (Batch Review)
+      - file: guides/bmad-epic-waves-js-migration
+        title: BMAD Epic Waves (JavaScript Migration)
       - file: python/prolog-guide
         title: Prolog Guide (Python)
       - file: rust/prolog-guide

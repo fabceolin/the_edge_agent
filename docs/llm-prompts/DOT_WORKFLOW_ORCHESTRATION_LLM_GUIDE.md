@@ -171,6 +171,7 @@ Each DOT node must have a `command` attribute that specifies what to execute:
 ```bash
 tea-python run --from-dot workflow.dot
 tea-python run --from-dot workflow.dot --dot-session my-session --dot-max-parallel 4
+tea-python run --from-dot workflow.dot --dot-schedule ready
 tea-python run --from-dot workflow.dot --dot-dry-run
 ```
 
@@ -211,25 +212,40 @@ tea-python run --from-dot stories.dot --dot-workflow bmad-story-validation.yaml 
 | `--dot-session` | `tea-dot` | Tmux session name |
 | `--dot-input` | None | Additional JSON input to merge |
 | `--dot-exec` | `tea-python` | Executable to use for running workflows |
-| `--dot-timeout` | 54000 | Command timeout in seconds (15h) |
-| `--dot-poll-interval` | 5 | Seconds between completion checks |
+| `--dot-schedule` | `waves` | When to start nodes: `waves` or `ready` (see below) |
+| `--dot-node-timeout` | 54000 | Maximum seconds for one node (15h) |
 | `--dot-dry-run` | false | Show plan without executing |
-| `--dot-stop-on-failure/--no-dot-stop-on-failure` | true | Stop execution after current phase if any node fails (TEA-CLI-008) |
+| `--dot-stop-on-failure/--no-dot-stop-on-failure` | true | Stop after a failure: at the end of the phase with `waves`, before the next node with `ready` (TEA-CLI-008) |
+| `--dot-dependency-safe-continue` | false | After a failure, block only the descendants of the failed node |
 | `--dot-start-wave` | 1 | Start from wave N (1-based). Waves 1 to N-1 are skipped (TEA-CLI-009) |
 | `--dot-start-step` | 1 | Start from step M in the starting wave (1-based). Steps 1 to M-1 are skipped (TEA-CLI-009) |
 | `--dot-start-from` | None | Start from the node with this label. Mutually exclusive with `--dot-start-wave/--dot-start-step` (TEA-CLI-009) |
 | `--verbose` / `-v` | 0 | Verbosity level (-v, -vv, -vvv) |
 
+**Schedule (`--dot-schedule`):**
+
+- `waves` (default): runs one phase at a time, in batches of `--dot-max-parallel`. Each batch waits for the previous batch.
+- `ready`: starts a node when its dependencies finish and a slot is free. A slow node delays only its own descendants.
+
+Use `ready` when the nodes have different durations. The command of a node must finish all the work that its dependents need. `examples/workflows/bmad-epic-waves.yaml` uses `ready` because each node ends with the merge of its story.
+
+With `ready`, the dry run still groups the nodes by phase. A phase shows the dependency depth, not the start order.
+
+The option needs a `tea` version newer than 0.10.1. An older version rejects it.
+
 **Exit Code Behavior (TEA-CLI-008):**
 
 - Exit code 0: All nodes completed successfully
-- Exit code 1: One or more nodes failed (captured from actual workflow exit codes)
-- With `--dot-stop-on-failure` (default): Stops after current phase completes if any node fails, skips remaining phases
-- With `--no-dot-stop-on-failure`: Continues all phases regardless of failures, reports failures at the end
+- Exit code 1: One or more nodes failed, were blocked by a dependency, or did not start
+- With `--dot-stop-on-failure` (default) and `waves`: Stops after current phase completes if any node fails, skips remaining phases
+- With `--dot-stop-on-failure` (default) and `ready`: Starts no new node after the first failure, waits for the active nodes, and lists the others as `Not started`
+- With `--dot-dependency-safe-continue`: Blocks every descendant of a failed node and runs the other nodes. This option takes precedence over the other two
+- With `--no-dot-stop-on-failure`: Runs every node, including the descendants of a failed node, and reports failures at the end
 
 **Summary output includes:**
 - Failed nodes with their exit codes or error messages
-- Skipped phases (when stopped due to failure)
+- Skipped phases (when `waves` stopped due to failure) or nodes not started (when `ready` stopped)
+- Nodes blocked by a dependency
 
 **Resuming Failed Workflows (TEA-CLI-009):**
 

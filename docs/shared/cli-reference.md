@@ -205,6 +205,7 @@ tea run --from-dot workflow.dot
 tea run --from-dot workflow.dot --dot-session my-session
 tea run --from-dot workflow.dot --dot-max-parallel 4
 tea run --from-dot workflow.dot --dot-dry-run
+tea run --from-dot workflow.dot --dot-schedule ready      # Start each node when its dependencies finish
 
 # Workflow mode: run a YAML for each DOT node
 tea run --from-dot stories.dot --dot-workflow bmad-validation.yaml
@@ -224,7 +225,23 @@ tea run --from-dot workflow.dot --dot-start-wave 2 --dot-dry-run  # Preview skip
 
 Exit code behavior for `--from-dot`:
 - Exit code 0: All nodes completed successfully
-- Exit code 1: One or more nodes failed (actual exit codes captured)
+- Exit code 1: One or more nodes failed, were blocked by a dependency, or did not start (actual exit codes captured)
+
+Schedule (`--dot-schedule`):
+- `waves` (default): Runs one phase at a time, in batches of `--dot-max-parallel`. Each batch waits for the previous batch to finish.
+- `ready`: Starts a node as soon as its dependencies finish and one of the `--dot-max-parallel` slots is free. A slow node delays only its own descendants.
+
+Failure policies:
+
+| Option | `waves` | `ready` |
+|--------|---------|---------|
+| `--dot-stop-on-failure` (default) | Finishes the current phase, including its later batches. Then stops and lists `Skipped phases`. | Starts no new node after the first failure. Waits for the active nodes. Then prints `Not started: <label> [id=<id>]` for each node that did not run. |
+| `--dot-dependency-safe-continue` | Blocks every descendant of a failed node. Runs the other nodes. | Same. |
+| `--no-dot-stop-on-failure` | Runs every node, including the descendants of a failed node. | Same. A failed dependency counts as finished. |
+
+`--dot-dependency-safe-continue` takes precedence over the other two options. It prints `Dependency-blocked: <label> [id=<id>]` for each blocked node.
+
+With `ready`, the `--dot-start-*` options skip the same nodes as with `waves`. A skipped node counts as a finished dependency.
 
 Wave/step selection options (TEA-CLI-009):
 - `--dot-start-wave N`: Skip waves 1 to N-1, start from wave N (1-based)
