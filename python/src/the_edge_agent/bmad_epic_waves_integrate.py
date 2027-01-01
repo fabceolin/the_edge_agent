@@ -246,7 +246,8 @@ def prepare_worktree(
             elif line == f"branch refs/heads/{branch}" and current_path:
                 registered_path = current_path
                 break
-        if registered_path and os.path.realpath(registered_path) == os.path.realpath(path):
+        lost = bool(registered_path) and not os.path.exists(registered_path)
+        if registered_path and not lost and os.path.realpath(registered_path) == os.path.realpath(path):
             dirty = _out(path, "status", "--porcelain")
             if dirty:
                 receipt.update(
@@ -258,11 +259,12 @@ def prepare_worktree(
                 receipt.update(status="resumed", tip=tip, reused=True, base=_out(repo, "rev-parse", target), notes="preserved story worktree reused")
             write_receipt(receipts_dir, receipt)
             return receipt
-        if registered_path:
+        if registered_path and not lost:
             receipt.update(status="branch_not_integrated", tip=tip, notes=f"{branch}@{tip[:8]} is checked out at another worktree: {registered_path}")
         else:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            add = _git(repo, "worktree", "add", path, branch)
+            # --force: git still has the record of a directory that somebody deleted.
+            add = _git(repo, "worktree", "add", *(["--force"] if lost else []), path, branch)
             if add.returncode == 0:
                 receipt.update(status="resumed", tip=tip, reused=True, base=_out(repo, "rev-parse", target), notes="preserved branch reattached to worktree")
             else:

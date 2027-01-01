@@ -210,13 +210,22 @@ def retro_document_path(repo: str | Path, artifacts_dir: str, epic_key: str) -> 
 
 
 def resolve_retro_document(
-    repo: str | Path, output: str, *, sprint_status_rel: str = "", artifacts_dir: str = ""
+    repo: str | Path,
+    output: str,
+    *,
+    sprint_status_rel: str = "",
+    artifacts_dir: str = "",
+    epic_key: str = "",
+    since: str = "",
 ) -> tuple[str, str]:
     """Return ``(path relative to repo, "")``, or ``("", reason)`` without a valid document.
 
     The path in the last ``RETRO_DONE:`` line is only a claim. It must resolve to a
     file inside the repo that is committed in HEAD without later changes. It is never
     the status file, and it is inside ``artifacts_dir`` when that is set.
+
+    With ``epic_key``, it must also be the retrospective of this run: "retro" is in the
+    name, and the name has ``epic_key`` or the file changed after the commit ``since``.
     """
     claims = re.findall(r"RETRO_DONE:[ \t]*([^\r\n]*)", output or "")
     claim = claims[-1].strip(" \t*`\"'") if claims else ""
@@ -241,6 +250,17 @@ def resolve_retro_document(
         or _git(root, "diff", "--quiet", "HEAD", "--", f":(literal){rel}").returncode != 0
     ):
         return "", f"o documento {rel} não está commitado no HEAD"
+    if not path.read_bytes().strip():
+        return "", f"o documento {rel} está vazio"
+    if epic_key:
+        name = path.name.lower()
+        # "epics-1-2" is not the key of "epics-1-2-3-retro.md", but a date can follow it.
+        named = re.search(rf"(?<![\w-]){re.escape(epic_key.lower())}(?!\w|-\d+(?:-\d+)*-retro)", name)
+        changed = bool(since) and _git(
+            root, "diff", "--quiet", since, "HEAD", "--", f":(literal){rel}"
+        ).returncode == 1
+        if "retro" not in name or not (named or changed):
+            return "", f"o documento {rel} não é uma retrospectiva desta execução"
     return rel, ""
 
 

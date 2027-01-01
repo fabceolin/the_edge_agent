@@ -5,6 +5,7 @@ Every test uses real git repositories. The agents are stubs.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -451,3 +452,132 @@ def test_abort_without_the_lock_names_the_stories_that_already_merged(tmp_path, 
     out = capsys.readouterr().out
     assert "NADA" not in out
     assert f"durante a execução: {KEY}\n" in out and "mantidas: 36-2-x\n" in out
+
+
+# ---------------------------------------------------------------------------
+# A worktree directory that somebody deleted
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_deleted_directory_does_not_lose_the_commits(repo, tmp_path, moved) -> None:
+    def build(base: str) -> dict:
+        return run_node("bmad-epic-waves", "build_waves", graph_state(
+            repo, "DEPS: none", dry_run=False, integrate_in_flight=False,
+            worktree_base=str(tmp_path / base), receipts_dir=str(tmp_path / "receipts"),
+        ))["worktrees"][0]
+
+    first = build("one")
+    commit_file(Path(first["path"]), "work.py", "W = 1\n", "work")
+    tip = git(repo, "rev-parse", first["branch"])
+    shutil.rmtree(first["path"])
+    second = build("two" if moved else "one")
+    assert second["reused"] is True
+    assert git(repo, "rev-parse", first["branch"]) == tip
+    assert (Path(second["path"]) / "work.py").exists()
+
+
+def test_prepare_attaches_the_branch_of_a_deleted_directory(repo, tmp_path) -> None:
+    wt, receipts = tmp_path / "wt", tmp_path / "receipts"
+    prepare(repo, wt, receipts)
+    commit_file(wt, "work.py", "W = 1\n", "work")
+    shutil.rmtree(wt)
+    assert prepare(repo, wt, receipts)["status"] == "resumed"
+    assert (wt / "work.py").exists()
+
+
+def test_batch_merge_mode_keeps_a_worktree_at_another_path(repo, tmp_path) -> None:
+    def build(base: str) -> dict:
+        return run_node("bmad-epic-waves", "build_waves", graph_state(
+            repo, "DEPS: none", dry_run=False, integrate_in_flight=False,
+            worktree_base=str(tmp_path / base), receipts_dir=str(tmp_path / "receipts"),
+        ))["worktrees"][0]
+
+    work = Path(build("one")["path"]) / "work.py"
+    work.write_text("only copy\n")
+    build("two")
+    assert work.read_text() == "only copy\n"
+
+
+# ---------------------------------------------------------------------------
+# A rollback that cannot be safe is refused
+# ---------------------------------------------------------------------------
+
+OPEN_MERGE = "git merge --no-ff story/36-2-two > /dev/null\necho staged > base.txt\ngit add base.txt"
+
+
+def test_rollback_is_refused_when_the_open_merge_cannot_be_saved(repo, tmp_path) -> None:
+    git(repo, "branch", "recovery/epic-36/uncommitted")  # blocks the refs below that name
+    state, visited = run_workflow_part(
+        tmp_path, repo, {**two_conflicting_stories(repo, tmp_path), "test_command": "true"}, OPEN_MERGE
+    )
+    assert state["rollback_ok"] is False and visited[-1] == "summary"
+    assert (repo / "base.txt").read_text() == "staged\n"
+
+
+def test_rollback_is_refused_when_the_resolution_cannot_be_saved(repo, tmp_path) -> None:
+    git(repo, "branch", "recovery")
+    state, visited = run_workflow_part(
+        tmp_path, repo, {**two_conflicting_stories(repo, tmp_path), "test_command": "false"}, RESOLVE
+    )
+    assert state["rollback_ok"] is False and visited[-1] == "summary"
+    assert "refs de recuperação incompletas" in state["rollback_note"]
+    assert git(repo, "rev-parse", "HEAD") != state["post_merge_head"]
+
+
+@pytest.mark.parametrize("case", ["snapshot", "abort", "no head"])
+def test_rollback_is_refused_when_a_step_fails(repo, tmp_path, monkeypatch, case) -> None:
+    import the_edge_agent.bmad_epic_waves_git as git_module
+
+    state = two_conflicting_stories(repo, tmp_path)
+    state |= {"repo_path": str(repo), "epic_key": "epic-36", "test_command": "true"}
+    state |= run_node("bmad-epic-waves", "merge_worktrees", state)
+    assert state["pending_resolution"]
+    subprocess.run(["sh", "-c", OPEN_MERGE], cwd=repo, check=False)
+    real = subprocess.run
+
+    def fail_abort(command, *args, **kwargs):
+        if command == ["git", "merge", "--abort"]:
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="abort failed")
+        return real(command, *args, **kwargs)
+
+    def no_snapshot(*args):
+        raise RuntimeError("no space")
+
+    with monkeypatch.context() as patch:
+        if case == "snapshot":
+            patch.setattr(git_module, "snapshot_uncommitted", no_snapshot)
+        elif case == "abort":
+            patch.setattr(subprocess, "run", fail_abort)
+        else:
+            state["post_merge_head"] = ""
+        result = run_node("bmad-epic-waves", "verify_resolution", {**state, "resolution_output": ""})
+    assert result["rollback_ok"] is False
+    if case != "no head":
+        assert (repo / "base.txt").read_text() == "staged\n"
+
+
+@pytest.mark.parametrize("command", ["git merge --squash story/36-2-two", "git cherry-pick story/36-2-two"])
+def test_conflict_without_an_open_merge_is_not_a_finished_rollback(repo, tmp_path, command) -> None:
+    state, visited = run_workflow_part(
+        tmp_path, repo, {**two_conflicting_stories(repo, tmp_path), "test_command": "true"},
+        f"{command} > /dev/null 2>&1",
+    )
+    assert state["rollback_ok"] is False and visited[-1] == "summary"
+    assert "shared.py" in state["rollback_note"] and "git restore" in state["rollback_note"]
+
+
+def test_story_that_never_started_is_not_a_failure(repo, tmp_path, capsys) -> None:
+    keys = ["36-1-a", "36-2-b"]
+    state = {
+        "repo_path": str(repo),
+        "worktrees": [{"key": k, "branch": f"story/{k}", "path": str(tmp_path / k)} for k in keys],
+        "run_waves_results": {"rc": 1, "succeeded": [], "failed": keys[:1]},
+    }
+    state |= run_node("bmad-epic-waves", "merge_worktrees", state)
+    assert {k: v["kind"] for k, v in state["unmerged_reasons"].items()} == {
+        keys[0]: "failed", keys[1]: "not_started"}
+    assert state["merge_conflicts"] == keys
+    capsys.readouterr()
+    run_node("bmad-epic-waves", "summary", state)
+    assert "Stories que não começaram:\n  36-2-b" in capsys.readouterr().out

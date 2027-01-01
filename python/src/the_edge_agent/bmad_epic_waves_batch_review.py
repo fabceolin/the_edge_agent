@@ -416,6 +416,22 @@ def _dirty_paths(snapshot: TreeSnapshot) -> list[str]:
     return sorted(line[3:].strip().strip('"') for line in snapshot.status_lines)
 
 
+def _edited_paths(snapshot: TreeSnapshot) -> list[str]:
+    """Return the tracked files with uncommitted edits. Untracked files do not count."""
+    return sorted(
+        line[3:].strip().strip('"') for line in snapshot.status_lines if not line.startswith("??")
+    )
+
+
+def _review_cache_key(snapshot: TreeSnapshot) -> str:
+    """Name what the reviewers read: HEAD, and a digest of the uncommitted files if any."""
+    head = snapshot.head[:12]
+    if not snapshot.status_lines:
+        return head
+    dirty = "\n".join([snapshot.diff_sha256, *sorted(snapshot.status_lines)])
+    return f"{head}+{hashlib.sha256(dirty.encode('utf-8', 'surrogateescape')).hexdigest()[:12]}"
+
+
 def tree_mutated(before: TreeSnapshot, after: TreeSnapshot) -> tuple[bool, str]:
     """Return ``(mutated, reason)`` comparing two snapshots."""
     reasons: list[str] = []
@@ -910,20 +926,28 @@ _FINDING_HEADING_RE = re.compile(
 _FINDINGS_HEADER_RE = re.compile(
     r"^##\s+(?:achados(?:\s+verificados\b|\s*:?\s*$)|verified\s+findings\b|findings\b)", re.I
 )
-_SEVERITY = r"(?:CRITICAL|HIGH|MEDIUM|CR[IÍ]TIC[OA]|ALT[OA]|M[EÉ]DI[OA])"
+# The section that verifies earlier findings. The prompt says that a finding which is
+# still open goes to the findings section.
+_PRIOR_HEADER_RE = re.compile(
+    r"^##\s+(?!.*\b(?:abert[oa]s?|open|pendentes?|pending)\b)"
+    r".*\b(?:anterior(?:es)?|prior|previous|(?:fix|corre[cç][aã]o|rodada|round)\s+\(?(?:round|rodada)?\s*\d+)\b",
+    re.I,
+)
+_SEVERITY = r"(?:CRITICAL|BLOCKER|HIGH|MEDIUM|CR[IÍ]TIC[OA]|ALT[OA]|M[EÉ]DI[OA])"
 _STORY_ID = r"`?\d[\w.]*-\w[\w.-]*`?"
 # What can come before the severity: heading, list, table and symbol marks, the word
 # "finding", and the story.
-_LINE_MARKS_RE = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|\|\s*|[^\w\s\[\]()`'\"<>|#*+-]+\s*)*")
+_LINE_MARKS_RE = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|\[[ xX]\]\s+|\d+[.)]\s+|[a-z]\)\s+|\|\s*|[^\w\s\[\]()`'\"<>|#*+-]+\s*)*")
 _FINDING_LABEL = (
-    r"(?:(?:achado|finding|issue|bug|defeito|problema)\b\s*#?\d*\s*[:.)—–-]?\s*)?"
+    r"(?:(?:(?:achado|finding|issue|bug|defeito|problema)\b\s*#?[A-Za-z]?\d*|[A-Za-z]{1,2}-?\d+"
+    r"|severity|severidade)\s*[:.)—–-]?\s*)?"
 )
 # A severity in brackets, or a severity with a delimiter or a story beside it. Prose
 # such as "HIGH is the log level" or "High availability" has none of them.
 _FINDING_START_RE = re.compile(
     rf"^{_FINDING_LABEL}(?:"
     rf"(?:\[?{_STORY_ID}\]?\s*[:,—–-]?\s*)?[\[(]\s*`?{_SEVERITY}`?\s*(?:[^\w\s\])][^\])]*)?[\])]"
-    rf"|\[?(?:story\s+)?{_STORY_ID}\]?\s*[:,—–-]?\s*{_SEVERITY}\b"
+    rf"|\[?(?:story\s+)?{_STORY_ID}\]?\s*[:,|—–-]?\s*{_SEVERITY}\b"
     rf"|{_SEVERITY}(?:\s*[:—–(\[]|\s+-\s|\s+{_STORY_ID})"
     r")",
     re.I,
@@ -931,6 +955,17 @@ _FINDING_START_RE = re.compile(
 # A heading can have no delimiter: "### HIGH Leak in the log".
 _FINDING_START_HEADING_RE = re.compile(
     rf"^{_SEVERITY}\s+(?!(?i:findings?|achados?|issues?|severity|severidade)\b)\w"
+)
+# "### Leak in the log [HIGH]": the severity is after the title.
+_FINDING_END_HEADING_RE = re.compile(rf"[\[(]\s*{_SEVERITY}\s*[\])]", re.I)
+_PRIOR_WORD_RE = re.compile(r"\b(?:anterior(?:es)?|prior|previous)\b", re.I)
+# "- **HIGH** leak in the log", and not "- **HIGH** is the log level".
+_FINDING_BOLD_RE = re.compile(
+    rf"^(?:[-+*]|\d+[.)])\s+\*\*{_SEVERITY}\*\*\s+(?!(?:é|is|are|was|era|são|significa|means)\b)\w", re.I
+)
+# A finding can have its severity in a field below the title.
+_SEVERITY_FIELD_RE = re.compile(
+    rf"^(?:[-+*]\s+)?\**(?:severity|severidade)\**\s*[:=]\s*\**\s*[\[(`]?{_SEVERITY}\b", re.I
 )
 # "HIGH: 0" and "HIGH: none" count findings, they are not findings.
 _FINDING_TALLY_RE = re.compile(
@@ -941,9 +976,15 @@ _FINDING_TALLY_RE = re.compile(
 _FIXED = r"(?:FIXED|RESOLVED|ADDRESSED|CORRIGID[OA]S?|RESOLVID[OA]S?|SANAD[OA]S?)"
 # The status of a finding: right after a delimiter, and not the start of other text,
 # as in "timeout: fixed value ignores the setting".
+_FIXED_LEAD = r"(?:(?:confirmed|confirmad[oa]|verified|verificad[oa]|now|already|j[áa]|fully|totalmente)\s+)?"
+_FIXED_PLACE = r"\s*(?:at|in|on|by|em|no|na|nos|nas|por|pel[oa]|via)\s+"
 _FIXED_RE = re.compile(
-    r"(?:[:—–|()\]✅]|\s-)\s*(?:(?:confirmed|confirmad[oa]|verified|verificad[oa]|now|already|j[áa]|fully|totalmente)\s+)?"
-    rf"{_FIXED}(?=\s*(?:$|[.,;:!()|\]—–`✅]|(?:at|in|on|by|em|no|na|nos|nas|por|pel[oa]|via)\b))",
+    rf"(?:[:—–|()\]✅]|\s-)\s*{_FIXED_LEAD}{_FIXED}(?:(?=\s*(?:$|[.,;:!()|\]—–`✅]))"
+    # After a preposition, only evidence: "resolved by the wrong tenant" is an open finding.
+    rf"|(?={_FIXED_PLACE}(?:(?:the|o|a|this|este|esta)\s+)?"
+    r"(?:[`(]|HEAD\b|commits?\b|rounds?\b|rodadas?\b|[0-9a-f]{7,40}\b|[\w./-]+\.\w+|[\w.-]+/[\w./-]+)))"
+    # "— Fixed on both sides: `a.py:1`"
+    rf"|[—–]\s*{_FIXED_LEAD}{_FIXED}(?={_FIXED_PLACE}[^`]*:\s*`)",
     re.I,
 )
 _NOT_FIXED_RE = re.compile(
@@ -963,8 +1004,16 @@ def _is_unread_finding(line: str) -> bool:
     text = line.strip()
     marks = _LINE_MARKS_RE.match(text).group(0)
     text = text[len(marks):].replace("*", "").strip()
-    starts = _FINDING_START_RE.match(text) or (
-        "#" in marks and _FINDING_START_HEADING_RE.match(text)
+    starts = (
+        _FINDING_START_RE.match(text)
+        or _FINDING_BOLD_RE.match(line.strip())
+        or (
+            "#" in marks
+            and (
+                _FINDING_START_HEADING_RE.match(text)
+                or (_FINDING_END_HEADING_RE.search(text) and not _PRIOR_WORD_RE.search(text))
+            )
+        )
     )
     if not starts or _FINDING_TALLY_RE.match(text):
         return False
@@ -1013,10 +1062,12 @@ def parse_batch_review_report(
 ) -> ParsedBatchReport:
     """Parse ``## Veredito por Story`` and ``## Achados Verificados`` fail-closed.
 
-    ``unread_findings`` makes the report invalid. It gets each line of the findings
-    section that starts like an open finding and has another format, and each story with
-    more findings in the table than in the text. Notes, fixed findings and quoted code
-    are not findings.
+    ``unread_findings`` makes the report invalid. It gets each line that starts like an
+    open finding and has another format, and each story with more findings in the table
+    than in the text. Notes, fixed findings and quoted code are not findings.
+
+    A reviewer can rename the findings section, so every line counts, except the rows of
+    the verdict table and the section that verifies earlier findings.
     """
     stories_by_key = {s.key.lower(): s for s in batch.stories}
     stories_by_short = {s.short_id.lower(): s for s in batch.stories}
@@ -1024,7 +1075,8 @@ def parse_batch_review_report(
     lines = markdown.splitlines()
     table_found = False
     in_verdict_section = False
-    in_findings_section = False
+    in_prior_section = False
+    title_seen = False  # a heading came after the last finding that was read
 
     raw_verdicts: dict[str, StoryVerdict] = {}
     findings: list[ReviewFinding] = []
@@ -1070,27 +1122,34 @@ def parse_batch_review_report(
             _close_findings()
             table_found = True
             in_verdict_section = True
-            in_findings_section = False
+            in_prior_section = False
             continue
         if _FINDINGS_HEADER_RE.match(stripped):
             _flush_finding()
             _close_findings()
             in_verdict_section = False
-            in_findings_section = True
+            in_prior_section = False
             continue
-        if stripped.startswith("## ") and not (
-            in_findings_section and (fence or _is_unread_finding(line))
-        ):
+        if stripped.startswith("## ") and not fence and not _is_unread_finding(line):
             _flush_finding()
             _close_findings()
             in_verdict_section = False
-            in_findings_section = False
+            in_prior_section = bool(_PRIOR_HEADER_RE.match(stripped))
+            title_seen = True
+            continue
+        if in_prior_section:
+            if _is_unread_finding(line) and _NOT_FIXED_RE.search(line):
+                unread.append(stripped)
             continue
 
-        if in_verdict_section and stripped.startswith("|") and stripped.endswith("|"):
-            cells = [c.strip() for c in stripped.strip("|").split("|")]
-            if len(cells) < 5:
-                continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if (
+            in_verdict_section
+            and not fence
+            and stripped.startswith("|")
+            and stripped.endswith("|")
+            and len(cells) >= 5
+        ):
             first_clean = _clean_cell(cells[0]).lower()
             if first_clean in ("story", "história", "historia") or set(first_clean) <= {"-", ":", " "}:
                 continue
@@ -1125,7 +1184,7 @@ def parse_batch_review_report(
                 round_num=round_num,
             )
 
-        elif in_findings_section:
+        else:
             fm = _FINDING_HEADING_RE.match(stripped)
             if fm:
                 _flush_finding()
@@ -1139,7 +1198,8 @@ def parse_batch_review_report(
                 if story is not None:
                     # A finding is never lost: it counts also inside a fence, which was
                     # then left open by the text before it.
-                    fence = ""
+                    _close_findings()
+                    title_seen = False
                     current_finding_header = (sev, story, title, loc)
                     current_finding_body = []
                 else:
@@ -1155,10 +1215,14 @@ def parse_batch_review_report(
                     unread_in_fence.clear()
                 elif _is_unread_finding(line):
                     unread_in_fence.append(stripped)
-            elif mark:
+            elif mark and not (mark[1][0] == "`" and "`" in mark[2]):  # "```x = 1```" is one line
                 fence = mark[1]
             elif _is_unread_finding(line):
                 unread.append(stripped)
+            elif (current_finding_header is None or title_seen) and _SEVERITY_FIELD_RE.match(stripped):
+                unread.append(stripped)
+            elif stripped.startswith("#"):
+                title_seen = True
             if current_finding_header is not None:
                 current_finding_body.append(line)
 
@@ -1822,6 +1886,7 @@ def run_review_round(
     integration_batch: ReviewBatch | None = None,
     integration_base: str = "",
     integration_held_back: Sequence[StoryVerdict] = (),
+    tree_key: str = "",
 ) -> tuple[
     dict[str, dict], dict[str, StoryVerdict], list[ReviewFinding], ParsedBatchReport | None
 ]:
@@ -1863,8 +1928,9 @@ def run_review_round(
         out_err = round_dir / f"{batch.batch_id}.err"
         is_integration = batch.batch_id == INTEGRATION_BATCH_ID
         parse_report = parse_integration_report if is_integration else parse_batch_review_report
-        # An integration report is valid only for the same HEAD and the same base.
-        cache_key = f"{integration_base}..{head_sha}" if is_integration else head_sha
+        # A report is valid only for the same files. An integration report also needs the same base.
+        reviewed = tree_key or head_sha
+        cache_key = f"{integration_base}..{reviewed}" if is_integration else reviewed
 
         out_unchecked = round_dir / f"{batch.batch_id}.unchecked.md"
         # Left by a process that died before the tree check: it proves nothing.
@@ -2393,9 +2459,15 @@ _SECRET_VALUE = r"""(?!["']?\$)(?:"[^"]*"|'[^']*'|[^\s;&|"'])+"""
 _HEADER_VALUE = r"""(?!\$)[^\s"']+"""
 _SECRET_RES = (
     re.compile(rf"({_SECRET_NAME}=|--{_SECRET_NAME}\s+){_SECRET_VALUE}", re.I),
-    re.compile(rf"(\bauthorization:\s*(?:\w+\s+)?|\bx-{_SECRET_NAME}:\s*){_HEADER_VALUE}", re.I),
+    re.compile(rf"(\b(?:[A-Z0-9]+_)+(?:KEY|PWD|PASS)=|\bPASS=){_SECRET_VALUE}"),
+    re.compile(
+        rf"(\bauthorization:\s*(?:\w+\s+)?|\bx-{_SECRET_NAME}:\s*)(?!\w+\s+\$){_HEADER_VALUE}", re.I
+    ),
+    re.compile(r"""(\bcookie:\s*)(?!\$)[^"'\n]+""", re.I),
+    re.compile(r"""(\bcurl\b[^|;&\n]*?\s(?:-u|--user)[\s=]*["']?[^\s:"'$]+:)(?!\$)[^\s"']+"""),
     re.compile(r"(://[^\s:/@]*:)(?!\$)[^\s@]+(?=@)"),
-    re.compile(r"()\b(?:sk-|ghp_|github_pat_|xox[abp]-|AKIA)[\w-]{16,}"),
+    re.compile(r"(https?://)(?![\$\[])[^\s:/@]{8,}(?=@)"),
+    re.compile(r"()\b(?:sk-|gh[opsur]_|glpat-|github_pat_|xox[abp]-|AKIA)[\w-]{16,}"),
 )
 
 
@@ -2412,7 +2484,8 @@ def render_rerun_command(
     """Return the shell command that repeats this review over ``pending``."""
 
     def providers_json(specs: Sequence[ProviderSpec]) -> str:
-        return json.dumps([asdict(p) for p in specs], ensure_ascii=False) if specs else ""
+        rows = [{**asdict(p), "command": _redact_secrets(p.command)} for p in specs]
+        return json.dumps(rows, ensure_ascii=False) if rows else ""
 
     options = {
         "--repo": str(Path(config.repo_path).resolve()),
@@ -2425,7 +2498,7 @@ def render_rerun_command(
         "--providers": providers_json(config.providers),
         "--fallback-providers": providers_json(config.fallback_providers),
         "--fix-harness": config.fix_harness,
-        "--fix-harness-command": config.fix_command,
+        "--fix-harness-command": _redact_secrets(config.fix_command),
         "--fix-model": config.fix_model,
         "--fix-timeout": str(config.fix_timeout),
         "--max-stories": str(config.max_stories_per_batch),
@@ -2814,9 +2887,23 @@ def execute_batch_review(
         halt_reason = base_error
         print(f"batch_review: FAIL-CLOSED: {halt_reason}", file=sys.stderr, flush=True)
 
-    # When tests were deferred during waves, measure the merged tree upfront so
-    # reviewers and the fix agent have ground-truth integration test status.
-    if config.defer_tests and config.test_command and not halt_reason:
+    # An edit that is already here is not a mutation, but every reviewer reads it.
+    start_snap = snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes)
+    dirty_at_start = _dirty_paths(start_snap)
+    if dirty_at_start:
+        print(f"batch_review: uncommitted files at the start: {', '.join(dirty_at_start)}", flush=True)
+    edited_at_start = _edited_paths(start_snap)
+    if edited_at_start and config.promote_approved and not halt_reason:
+        # An approval would be about code that HEAD does not have.
+        halt_reason = (
+            "uncommitted edits at the start of the review: " + ", ".join(edited_at_start[:10])
+            + ". Discard or commit them, then repeat the review"
+        )
+        print(f"batch_review: FAIL-CLOSED: {halt_reason}", file=sys.stderr, flush=True)
+
+    # Measure the merged tree upfront, also when each story ran its own suite: no story
+    # may become done on a red tree, and the reviewers need the real status.
+    if config.test_command and not halt_reason:
         if config.lock_owner:
             heartbeat_main_repo_lock(str(repo_path), config.lock_owner)
         ok, sha, out = run_test_suite(repo_path, config.test_command, timeout=config.test_timeout)
@@ -2834,11 +2921,6 @@ def execute_batch_review(
             f"batch_review: pre-review suite ({config.test_command}) -> {'GREEN' if ok else 'RED'} at {sha[:8]}",
             flush=True,
         )
-
-    # An edit that is already here is not a mutation, but every reviewer reads it.
-    dirty_at_start = _dirty_paths(snapshot_git_tree(repo_path, ignore_prefixes=ignore_prefixes))
-    if dirty_at_start:
-        print(f"batch_review: uncommitted files at the start: {', '.join(dirty_at_start)}", flush=True)
 
     pending_story_keys = [s.key for s in stories]
     prior_findings: list[ReviewFinding] = [_open_finding(f) for f in open_before]
@@ -2891,6 +2973,7 @@ def execute_batch_review(
             batches=batches,
             config=config,
             head_sha=head_sha[:12],
+            tree_key=_review_cache_key(before_snap),
             round_num=round_num,
             round_dir=round_dir,
             prior_findings=prior_findings,
@@ -2917,7 +3000,8 @@ def execute_batch_review(
             integration_verdicts = integration_report.verdicts
             integration_findings = list(integration_report.findings)
             integration = {"ran": True, "ok": True, "reason": ""}
-            metadata["integration_open"] = [asdict(f) for f in integration_findings]
+            if not mutated:  # a rejected report proves no earlier finding fixed
+                metadata["integration_open"] = [asdict(f) for f in integration_findings]
             metadata["integration_pending"] = (
                 mutated
                 or bool(integration_findings)
@@ -3326,7 +3410,10 @@ def build_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip the review of defects between the stories of the run",
     )
-    p.add_argument("--defer-tests", action="store_true")
+    p.add_argument(
+        "--defer-tests", action="store_true",
+        help="Say that the stories did not run the full suite. --test-command always runs before the review",
+    )
     p.add_argument("--test-command", default="")
     p.add_argument("--test-timeout", type=int, default=1800)
     p.add_argument("--lang", default="Português")
@@ -3416,8 +3503,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _cli_config(args: argparse.Namespace) -> BatchReviewConfig:
     """Build the review config; raise ``ValueError`` when the arguments or metadata are invalid."""
-    if REDACTED in args.test_command or REDACTED in args.extra_rules:
-        raise ValueError(f"replace {REDACTED} in --test-command and --extra-rules with the real value")
+    redacted = [
+        f"--{name.replace('_', '-')}"
+        for name in (
+            "test_command", "extra_rules", "fix_harness_command", "providers", "fallback_providers"
+        )
+        if REDACTED in str(getattr(args, name) or "")
+    ]
+    if redacted:
+        raise ValueError(f"replace {REDACTED} in {', '.join(redacted)} with the real value")
     repo = Path(args.repo).resolve()
 
     if args.stories.strip().lower() == "from-sprint-status":

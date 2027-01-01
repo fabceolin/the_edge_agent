@@ -75,3 +75,21 @@ def test_build_waves_prints_the_ignored_fields(tmp_path: Path, capsys) -> None:
     )
 
     assert "ignorados em batch_end: max_review_cycles, review_handoff" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("", True), ("  ", True), ("false", False), ("False", False), ("não", False), ("0", False),
+    ("true", True), (0, False), (1, True),
+])
+def test_defer_tests_as_text(value, expected) -> None:
+    assert resolve_review_policy({"defer_tests": value}).defer_tests is expected
+
+
+def test_unknown_flag_text_is_an_error() -> None:
+    with pytest.raises(ValueError, match="defer_tests"):
+        resolve_review_policy({"defer_tests": "talvez"})
+
+
+def test_build_waves_reads_the_integration_pass_as_text(tmp_path: Path) -> None:
+    state = graph_state(init_repo(tmp_path / "repo"), "DEPS: none", batch_review_integration_pass="false")
+    assert run_node("bmad-epic-waves", "build_waves", state)["batch_review_integration_pass"] is False
