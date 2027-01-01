@@ -1715,16 +1715,12 @@ def _run_provider_cli(
     if "stream-json" not in cmd:
         return rc, stdout, stderr
 
-    from the_edge_agent.actions.llm_actions import _claude_stream_result
+    from the_edge_agent.actions.llm_actions import _claude_stream_outcome
 
-    result = _claude_stream_result(stdout)
-    if result is None:
-        detail = f"{stderr}\nThe stream-json output has no result event".strip()
-        return rc or 1, "", detail
-    text = str(result.get("result") or "").strip()
-    if result.get("is_error"):
-        return rc or 1, "", f"{stderr}\n{text or result.get('subtype')}".strip()
-    return rc, text, stderr
+    result, error = _claude_stream_outcome(stdout)
+    if result is None or error:
+        return rc or 1, "", f"{stderr}\n{error}".strip()
+    return rc, str(result.get("result") or "").strip(), stderr
 
 
 def _timeout_detail(exc: subprocess.TimeoutExpired) -> str:

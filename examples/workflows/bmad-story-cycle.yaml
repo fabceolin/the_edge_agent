@@ -948,7 +948,7 @@ nodes:
             {% if state.finish_dirty %}
             ⚠️ **O finish anterior deixou a árvore suja.** Uma árvore suja bloqueia o merge desta story e todas as que dependem dela. Arquivos sem commit:
             {{ state.finish_dirty }}
-            Commite por nome os que pertencem a esta story. Se algum NÃO pertencer, não o commite nem o apague: devolva committed=false e diga qual é.
+            Commite por nome os que pertencem a esta story. Se algum NÃO pertencer, não o commite nem o apague: devolva committed=false e diga qual é. Se a árvore já estiver limpa e o trabalho desta story já estiver commitado, devolva committed=true com o HEAD atual.
             {% endif %}
             Seu papel é FINALIZAR (commit + status), não revisar de novo. Mas não aceite o veredito no escuro — verifique antes de commitar:
             1. **Reconfira a árvore.** {% if state.defer_tests or not state.test_command %}A suíte completa do repositório está adiada para o fim do épico (`defer_tests=true`): confirme apenas os testes direcionados dos arquivos desta story (não rode a suíte completa). {% else %}Rode `{{ state.test_command }}` e confirme verde. {% endif %}Rode `git status --porcelain` e confira a File List da story contra os arquivos modificados. Se os testes falharem, ou aparecerem arquivos que NÃO pertencem a esta story (trabalho de outra sessão no mesmo repo), PARE: devolva committed=false e descreva o que encontrou, sem commitar.
@@ -974,9 +974,16 @@ nodes:
                and evidence["commit_reason"] == "dirty_worktree"
                and evidence["marker_status"] != "false")
       if not retry:
+          if state.get("finish_retried") and evidence["commit_reason"] == "dirty_worktree":
+              print("finish_story: a árvore continua suja depois da nova tentativa; a story fica incompleta.")
           return {"_finish_next": "summary"}
-      dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"],
-                             cwd=state.get("repo_path", "."), capture_output=True, text=True).stdout.rstrip()
+      # As mesmas opções da evidência: um submódulo sujo também bloqueia o merge.
+      files = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
+                             cwd=state.get("repo_path", "."), capture_output=True, text=True, check=True
+                             ).stdout.rstrip().splitlines()
+      dirty = "\n".join(files[:50])
+      if len(files) > 50:
+          dirty += f"\n(e mais {len(files) - 50}: veja `git status --porcelain --untracked-files=all`)"
       print(f"finish_story: arquivos sem commit, nova tentativa única:\n{dirty}")
       return {"finish_retried": True, "finish_dirty": dirty, "_finish_next": "retry"}
     goto:

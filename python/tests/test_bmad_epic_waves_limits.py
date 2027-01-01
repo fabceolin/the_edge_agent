@@ -12,8 +12,10 @@ import yaml
 from typer.testing import CliRunner
 
 from the_edge_agent import bmad_epic_waves_batch_review as batch_review
+from the_edge_agent.actions.llm_actions import _claude_stream_outcome
 from the_edge_agent.cli import app
-from test_bmad_epic_waves_safety_nets import git, init_repo, run_node
+from test_bmad_epic_waves_batch_review import init_epic_repo, make_report
+from test_bmad_epic_waves_safety_nets import capture_run_waves_command, git, init_repo, run_node
 
 WORKFLOWS = Path(__file__).parents[2] / "examples/workflows"
 CYCLE = WORKFLOWS / "bmad-story-cycle.yaml"
@@ -34,10 +36,10 @@ DONE = {"type": "result", "is_error": False, "result": "DEV_DONE",
         "usage": {"input_tokens": 3, "output_tokens": 4}, "total_cost_usd": 0.5}
 
 
-def run_dev(tmp_path, events=1, pause=0.0, result=DONE, code=0, **state):
+def run_dev(tmp_path, events=1, pause=0.0, result=DONE, code=0, source=None, with_output=False, **state):
     """Run the real dev_story node, and its real provider, against a fake claude."""
     fake = tmp_path / "claude"
-    fake.write_text(FAKE_CLAUDE.format(events=events, pause=pause, result=result, code=code))
+    fake.write_text(source or FAKE_CLAUDE.format(events=events, pause=pause, result=result, code=code))
     fake.chmod(0o755)
     spec = yaml.safe_load(CYCLE.read_text())
     spec["nodes"] = [n for n in spec["nodes"] if n["name"] == "dev_story"]
@@ -51,11 +53,12 @@ def run_dev(tmp_path, events=1, pause=0.0, result=DONE, code=0, **state):
     outcome = CliRunner().invoke(app, ["run", str(path), "--input", json.dumps({
         "dev_harness_family": "claude", "dev_harness_command": str(fake), "story_key": "1-1-a", **state})])
     assert out.exists(), outcome.output
-    return json.loads(out.read_text())
+    dev = json.loads(out.read_text())
+    return (dev, outcome.output) if with_output else dev
 
 
 def test_a_working_claude_outlives_the_idle_limit(tmp_path):
-    out = run_dev(tmp_path, events=5, pause=0.6, dev_idle_timeout=2)
+    out = run_dev(tmp_path, events=8, pause=0.6, dev_idle_timeout=4)
     assert out["content"] == "DEV_DONE"
     assert out["usage"]["total_tokens"] == 7 and out["cost_usd"] == 0.5
 
@@ -74,6 +77,7 @@ def test_dev_timeout_limits_the_total_time(tmp_path):
     (None, 0, "no result event"),
     ({"type": "result", "is_error": True, "result": "usage limit"}, 0, "usage limit"),
     ({"type": "result", "is_error": True, "result": "usage limit"}, 1, "usage limit"),
+    ({"type": "result", "is_error": False, "subtype": "error_max_turns"}, 0, "error_max_turns"),
 ])
 def test_a_stream_without_a_good_result_is_an_error(tmp_path, result, code, expected):
     out = run_dev(tmp_path, result=result, code=code)
@@ -89,11 +93,92 @@ def test_every_claude_provider_streams_its_events(name):
         assert args[-3:] == ["--output-format", "stream-json", "--verbose"], provider
 
 
-def test_the_run_options_reach_the_story_and_the_suite():
-    text = (WORKFLOWS / "bmad-epic-waves.yaml").read_text()
-    for option, default in (("dev_timeout", 7200), ("dev_idle_timeout", 1800)):
-        assert f'"{option}": int(state.get("{option}") or {default})' in text
-    assert text.count('int(state.get("suite_timeout") or 1800)') == 2
+def test_an_error_names_the_cause_beside_a_warning(tmp_path):
+    source = """#!/usr/bin/env python3
+import json, sys
+print("deprecated flag", file=sys.stderr)
+print(json.dumps({"type": "result", "is_error": True, "result": "usage limit"}))
+sys.exit(1)
+"""
+    out = run_dev(tmp_path, source=source)
+    assert "deprecated flag" in out["error"] and "usage limit" in out["error"]
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"])
+def test_a_line_separator_in_the_text_does_not_cut_the_event(separator):
+    line = json.dumps({"type": "result", "result": f"a{separator}b"}, ensure_ascii=False)
+    result, error = _claude_stream_outcome(line + "\n")
+    assert error == "" and result["result"] == f"a{separator}b"
+
+
+def test_a_failure_before_the_first_event_keeps_its_text():
+    result, error = _claude_stream_outcome('{"type": "system"}\nInvalid API key\n')
+    assert result is None and "Invalid API key" in error and "system" not in error
+
+
+def test_the_terminal_shows_text_and_tools_and_not_json(tmp_path):
+    """One event is longer than a read of 4096 bytes, and the last line has no newline."""
+    source = """#!/usr/bin/env python3
+import json, sys
+print("plain one"); print("plain two")
+print(json.dumps({"type": "assistant", "message": {"content": [
+    {"type": "text", "text": "x" * 9000 + "END"}, {"type": "tool_use", "name": "Bash"}]}}))
+sys.stdout.write(json.dumps({"type": "result", "result": "LAST"}))
+"""
+    shown = run_dev(tmp_path, source=source, with_output=True)[1]
+    assert "plain one\nplain two\n" in shown
+    assert "x" * 9000 + "END\n[Bash]\n" in shown and "LAST\n" in shown
+    assert '"type"' not in shown
+
+
+def build_waves(tmp_path, **state):
+    repo = init_repo(tmp_path / "repo")
+    return run_node("bmad-epic-waves", "build_waves", {
+        "repo_path": str(repo), "epic_key": f"epic-{uuid.uuid4().hex[:6]}", "epic_num": 1, "dry_run": True,
+        "candidates": [{"key": "1-1-a", "title": "a", "epic_num": 1}], "deps": {"1-1-a": []},
+        "subgraph_path": str(CYCLE), **state})
+
+
+@pytest.mark.parametrize("given,expected", [
+    ({}, (7200, 1800)), ({"dev_timeout": 9000, "dev_idle_timeout": "2400"}, (9000, 2400))])
+def test_the_dev_limits_reach_the_story(tmp_path, given, expected):
+    dot = Path(build_waves(tmp_path, **given)["dot_path"]).read_text()
+    payload = json.loads(Path(re.search(r"--input @(\S+)", dot)[1]).read_text())
+    assert (payload["dev_timeout"], payload["dev_idle_timeout"]) == expected
+
+
+@pytest.mark.parametrize("name", ["dev_timeout", "dev_idle_timeout", "suite_timeout"])
+@pytest.mark.parametrize("value", [-1, "2h"])
+def test_an_invalid_limit_stops_before_the_stories(tmp_path, name, value):
+    with pytest.raises(ValueError, match=name):
+        build_waves(tmp_path, **{name: value})
+
+
+def test_a_missing_story_cycle_stops_before_the_stories(tmp_path):
+    with pytest.raises(FileNotFoundError, match="subgraph_path"):
+        build_waves(tmp_path, subgraph_path=str(tmp_path / "none.yaml"))
+
+
+@pytest.mark.parametrize("dev_timeout,expected", [(None, None), (7200, None), (30000, "99600")])
+def test_a_longer_dev_limit_widens_the_node_limit(tmp_path, monkeypatch, dev_timeout, expected):
+    command, _ = capture_run_waves_command(tmp_path, monkeypatch, {"dev_timeout": dev_timeout})
+    found = command[command.index("--dot-node-timeout") + 1] if "--dot-node-timeout" in command else None
+    assert found == expected
+
+
+def test_the_suite_limit_reaches_the_batch_review(tmp_path, monkeypatch):
+    seen = []
+
+    def capture(config, **_):
+        seen.append(config)
+        return {}
+
+    monkeypatch.setattr(batch_review, "execute_batch_review", capture)
+    repo = init_repo(tmp_path / "repo")
+    run_node("bmad-epic-waves", "batch_review", {
+        "repo_path": str(repo), "review_mode": "batch_end", "marked_review": ["1-1-a"],
+        "review_harness": "claude", "test_command": "true", "suite_timeout": 4321})
+    assert seen[0].test_timeout == 4321 and seen[0].fix_timeout == 3600
 
 
 def test_verify_epic_obeys_the_suite_timeout(tmp_path, capsys):
@@ -139,6 +224,49 @@ def test_a_clean_tree_or_a_refused_commit_goes_to_the_summary(story):
     assert check_finish(refused)["_finish_next"] == "summary"
 
 
+def test_the_second_finish_gets_the_files_and_the_story_completes(story, tmp_path, monkeypatch):
+    """The real nodes, route and prompt: the fake agent commits only after the dirty-tree warning."""
+    repo, state = story
+    calls = tmp_path / "calls"
+    fake = tmp_path / "claude"
+    fake.write_text(f"""#!/usr/bin/env python3
+import json, pathlib, subprocess, sys
+prompt = " ".join(sys.argv)
+with open({str(calls)!r}, "a") as log:
+    log.write("dirty\\n" if "left.py" in prompt else "first\\n")
+if "left.py" in prompt:
+    subprocess.run(["git", "add", "left.py"], check=True)
+    subprocess.run(["git", "commit", "-qm", "left"], check=True)
+else:
+    pathlib.Path("left.py").write_text("x = 1")
+print(json.dumps({{"type": "result", "result": "committed=true FINISH_DONE"}}))
+""")
+    fake.chmod(0o755)
+    spec = yaml.safe_load(CYCLE.read_text())
+    names = {"finish_story", "check_finish", "summary"}
+    spec["nodes"] = [n for n in spec["nodes"] if n["name"] in names]
+    spec["edges"] = [{"from": "__start__", "to": "finish_story"}] + [
+        e for e in spec["edges"] if e["from"] in names]
+    path = tmp_path / "finish.yaml"
+    path.write_text(yaml.safe_dump(spec))
+    monkeypatch.chdir(repo)
+    state = {k: v for k, v in state.items() if k != "finish_output"}
+    outcome = CliRunner().invoke(app, ["run", str(path), "--input", json.dumps({
+        **state, "story_key": "1-1-a", "review_status": "APPROVED", "review_handoff": "block",
+        "dev_harness_family": "claude", "dev_harness_command": str(fake)})])
+    assert calls.read_text().split() == ["first", "dirty"], outcome.output
+    assert "final_status=completed" in outcome.output
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def test_the_list_of_dirty_files_has_a_limit(story):
+    repo, state = story
+    for n in range(60):
+        (repo / f"f{n:02}.py").write_text("x")
+    dirty = check_finish(state)["finish_dirty"].splitlines()
+    assert len(dirty) == 51 and "e mais 10" in dirty[-1]
+
+
 # --- exact tmux targets ------------------------------------------------------
 
 
@@ -165,6 +293,15 @@ def test_a_window_with_the_name_of_the_session_does_not_take_the_nodes(tmp_path,
         assert log.read_text().strip() == name
     finally:
         subprocess.run(["tmux", "kill-server"])
+
+
+@pytest.mark.parametrize("node", ["run_waves", "escalate_failed"])
+def test_a_timeout_kills_only_the_exact_session(node):
+    """`kill-session -t epic-1` also matches `epic-10` when `epic-1` is gone."""
+    text = (WORKFLOWS / "bmad-epic-waves.yaml").read_text()
+    code = next(n["run"] for n in yaml.safe_load(text)["nodes"] if n["name"] == node)
+    targets = re.findall(r'"kill-session",\s*"-t",\s*(f?"[^"]*"|\w+)', code)
+    assert targets and all(t.startswith('f"={') for t in targets)
 
 
 def test_no_tmux_command_uses_a_bare_session_target():
@@ -216,14 +353,14 @@ def test_batch_review_keeps_a_working_claude_alive_and_returns_its_final_text(tm
     exe = fake_provider(
         tmp_path,
         """for _ in range(8):
-    time.sleep(0.3)
+    time.sleep(0.6)
     print(json.dumps({"type": "assistant", "message": {"content": []}}), flush=True)
 print(json.dumps({"type": "result", "is_error": False, "result": "| table |"}))
 """,
     )
     cmd = [exe, "--output-format", "stream-json"]
     got = batch_review._run_provider_cli(
-        cmd, prompt="p", cwd=tmp_path, timeout=30, idle_timeout=1.5
+        cmd, prompt="p", cwd=tmp_path, timeout=30, idle_timeout=4
     )
     assert got == (0, "| table |", "")
 
@@ -253,3 +390,39 @@ def test_batch_review_timeout_names_the_limit_that_fired(tmp_path, timeout, idle
             [exe], prompt="p", cwd=tmp_path, timeout=timeout, idle_timeout=idle
         )
     assert batch_review._timeout_detail(caught.value) == expected
+
+
+def fake_report(text):
+    return f"print(json.dumps({{'type': 'assistant'}}))\nprint(json.dumps({{'type': 'result', 'result': {text!r}}}))\n"
+
+
+def test_the_default_runners_return_the_text_and_not_the_events(tmp_path):
+    exe = fake_provider(tmp_path, fake_report("the report"))
+    spec = batch_review.ProviderSpec("claude", "claude-opus-5", effort="high", command=exe)
+    assert batch_review.default_review_runner(spec, "p", tmp_path, "b1", 1) == (0, "the report", "")
+    assert batch_review.default_fix_runner(
+        "claude", "claude-opus-5", "p", tmp_path, 30, command=exe) == (0, "the report", "")
+
+
+def test_the_round_log_and_the_halt_reason_name_the_silence_limit(tmp_path):
+    repo, base, tips = init_epic_repo(tmp_path, {"1-1-a": {"a.py": "A = 1\n"}})
+
+    def silent(*_, **__):
+        raise subprocess.TimeoutExpired("claude", 1500, stderr="idle-timed out after 1500s with no output")
+
+    def config(name):
+        return batch_review.BatchReviewConfig(
+            repo_path=repo, story_keys=["1-1-a"], target_branch="main", run_base_head=base, merged_tips=tips,
+            output_dir=str(tmp_path / name), providers=[batch_review.ProviderSpec("claude", "m")],
+            max_rounds=2, auto_fix=True, test_command="true")
+
+    batch_review.execute_batch_review(
+        config("a"), epic_key="epic-1", review_runner=silent, fix_runner=silent, retry_delay_seconds=0)
+    logs = "".join(p.read_text(errors="replace") for p in (tmp_path / "a").rglob("*.err*"))
+    assert "TIMEOUT 1500s with no output" in logs
+
+    report = make_report([("1-1", "CHANGES_REQUESTED", 1, 0, 0, "x")])
+    summary = batch_review.execute_batch_review(
+        config("b"), epic_key="epic-1", review_runner=lambda *_, **__: (0, report, ""),
+        fix_runner=silent, retry_delay_seconds=0)
+    assert "timed out after 1500s with no output" in summary["halt_reason"]

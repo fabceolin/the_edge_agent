@@ -46,7 +46,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 class _ShellIdleTimeout(Exception):
@@ -144,17 +144,42 @@ def _resolve_positive_float(value: Any, default: Optional[float] = None) -> Opti
     return parsed if parsed > 0 else default
 
 
-def _claude_stream_result(stdout: str) -> Optional[Dict[str, Any]]:
-    """Return the final ``result`` event of ``claude --output-format stream-json``."""
+def _is_claude_stream(provider: str, full_command: List[Any]) -> bool:
+    """Tell whether the command is a claude CLI that prints ``stream-json`` events."""
+    args = [str(arg) for arg in full_command]
+    streams = "--output-format=stream-json" in args or any(
+        pair == ("--output-format", "stream-json") for pair in zip(args, args[1:])
+    )
+    return streams and (
+        "claude" in provider.lower() or "claude" in os.path.basename(args[0]).lower()
+    )
+
+
+def _claude_stream_outcome(stdout: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Return the last ``result`` event of a claude stream, and an error text.
+
+    The error text is empty only for a run that finished. Some interrupted runs
+    have ``is_error`` false and name the cause in ``subtype`` only.
+    """
     result = None
-    for line in stdout.splitlines():
+    plain = []
+    # str.splitlines() also cuts at U+2028 and U+0085, which JSON allows in a string.
+    for line in stdout.split("\n"):
         try:
             event = json.loads(line)
         except ValueError:
+            plain.append(line)
             continue
         if isinstance(event, dict) and event.get("type") == "result":
             result = event
-    return result
+    if result is None:
+        # A CLI that fails before the first event writes the cause as plain text.
+        text = "\n".join(plain).strip()[-2000:]
+        return None, f"{text}\nThe stream-json output has no result event".strip()
+    subtype = str(result.get("subtype") or "success")
+    if result.get("is_error") or subtype != "success":
+        return result, str(result.get("result") or "").strip() or subtype
+    return result, ""
 
 
 def _claude_stream_summary(line: str) -> str:
@@ -162,9 +187,9 @@ def _claude_stream_summary(line: str) -> str:
     try:
         event = json.loads(line)
     except ValueError:
-        return line
+        return f"{line}\n"
     if not isinstance(event, dict):
-        return line
+        return f"{line}\n"
     if event.get("type") == "result":
         return str(event.get("result") or "") + "\n"
     message = event.get("message")
@@ -558,7 +583,10 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
         )
         if isinstance(provider_timeout, str):
             # A templated YAML value can arrive as text.
-            provider_timeout = _resolve_positive_float(provider_timeout, default=300.0)
+            provider_timeout = _resolve_positive_float(
+                provider_timeout,
+                default=_resolve_positive_float(config.get("timeout"), default=300.0),
+            )
         provider_idle_timeout = _resolve_positive_float(
             kwargs.get("idle_timeout")
             if kwargs.get("idle_timeout") is not None
@@ -602,7 +630,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
 
         # `claude -p` prints only at the end with the text and json formats, so
         # idle_timeout kills a healthy agent. stream-json prints every event.
-        claude_stream = "stream-json" in full_command
+        claude_stream = _is_claude_stream(shell_provider, full_command)
 
         # Check if prompt was passed as arg (contains {prompt} placeholder)
         prompt_in_args = any("{prompt}" in str(a) for a in args)
@@ -699,6 +727,18 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                 stdout_chunks: list = []
                 stderr_chunks: list = []
                 stream_tail = ""
+
+                def show(text: str) -> None:
+                    """Write agent output to the terminal, one whole event at a time."""
+                    nonlocal stream_tail
+                    if not verbose:
+                        return
+                    if claude_stream:
+                        *lines, stream_tail = (stream_tail + text).split("\n")
+                        text = "".join(_claude_stream_summary(line) for line in lines)
+                    sys.stderr.write(text)
+                    sys.stderr.flush()
+
                 try:
                     sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
                     sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
@@ -755,9 +795,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                                         text_chunk = data.decode("utf-8", errors="replace")
                                         if key.data == "stdout":
                                             stdout_chunks.append(text_chunk)
-                                            if verbose:
-                                                sys.stderr.write(text_chunk)
-                                                sys.stderr.flush()
+                                            show(text_chunk)
                                         else:
                                             stderr_chunks.append(text_chunk)
                             break
@@ -805,17 +843,7 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                             text_chunk = data.decode("utf-8", errors="replace")
                             if key.data == "stdout":
                                 stdout_chunks.append(text_chunk)
-                                if verbose:
-                                    if claude_stream:
-                                        *lines, stream_tail = (
-                                            stream_tail + text_chunk
-                                        ).split("\n")
-                                        text_chunk = "".join(
-                                            _claude_stream_summary(line)
-                                            for line in lines
-                                        )
-                                    sys.stderr.write(text_chunk)
-                                    sys.stderr.flush()
+                                show(text_chunk)
                             else:
                                 stderr_chunks.append(text_chunk)
 
@@ -823,6 +851,8 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                             child_exited_at = time.monotonic()
                 finally:
                     sel.close()
+                    if stream_tail:
+                        show("\n")
 
                 stdout = "".join(stdout_chunks)
                 stderr = "".join(stderr_chunks)
@@ -858,12 +888,13 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
                     kill_proc_fallback=False,
                 )
 
-            stream_result = _claude_stream_result(stdout) if claude_stream else None
+            stream_result, stream_error = (
+                _claude_stream_outcome(stdout) if claude_stream else (None, "")
+            )
 
             if proc.returncode != 0:
-                detail = stderr
-                if stream_result is not None and not stderr.strip():
-                    detail = str(stream_result.get("result") or "")
+                # stderr can hold only a warning while the stream names the cause.
+                detail = f"{stderr}\n{stream_error}".strip() if stream_error else stderr
                 return {
                     "error": f"Shell command failed (exit {proc.returncode}): {detail}",
                     "success": False,
@@ -871,21 +902,9 @@ def register_actions(registry: Dict[str, Callable], engine: Any) -> None:
 
             content = stdout.strip()
             if claude_stream:
-                if stream_result is None:
-                    return {
-                        "error": "The stream-json output has no result event",
-                        "success": False,
-                    }
-                if stream_result.get("is_error"):
-                    return {
-                        "error": str(
-                            stream_result.get("result")
-                            or stream_result.get("subtype")
-                            or "The stream-json result is an error"
-                        ),
-                        "success": False,
-                    }
-                content = json.dumps({"result": "", **stream_result})
+                if stream_error:
+                    return {"error": stream_error, "success": False}
+                content = json.dumps({"result": "", **(stream_result or {})})
             usage_dict: Dict[str, Any] = {}
             cost_usd: Optional[float] = None
             model_usage = None

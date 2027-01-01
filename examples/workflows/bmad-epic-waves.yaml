@@ -924,6 +924,17 @@ nodes:
     run: |
       import os, re, json
 
+      # Um limite inválido para aqui, antes dos worktrees e dos agentes de desenvolvimento.
+      limits = {}
+      for _name, _default in (("dev_timeout", 7200), ("dev_idle_timeout", 1800), ("suite_timeout", 1800)):
+          _raw = state.get(_name) or _default
+          try:
+              limits[_name] = int(_raw)
+          except (TypeError, ValueError):
+              limits[_name] = 0
+          if limits[_name] <= 0:
+              raise ValueError(f"{_name} inválido: {_raw!r} (esperado inteiro > 0, em segundos)")
+
       candidates = state.get("candidates", [])
       stories = state.get("stories", [])
       epic_num = state.get("epic_num", "")
@@ -1379,6 +1390,8 @@ nodes:
       subgraph_path = state.get("subgraph_path") or _default_subgraph
       if not os.path.isabs(subgraph_path):
           subgraph_path = os.path.join(_tea_home, subgraph_path)
+      if not os.path.isfile(subgraph_path):
+          raise FileNotFoundError(f"ciclo da story não encontrado: {subgraph_path}; informe subgraph_path")
       print(f"Ciclo da story: {subgraph_path}")
       skills_dir = state.get("skills_dir")
       if not skills_dir:
@@ -1619,8 +1632,8 @@ nodes:
           "review_harness_command": review_harness_command,
           "test_command": "" if defer_tests else state.get("test_command", ""),
           "defer_tests": defer_tests,
-          "dev_timeout": int(state.get("dev_timeout") or 7200),
-          "dev_idle_timeout": int(state.get("dev_idle_timeout") or 1800),
+          "dev_timeout": limits["dev_timeout"],
+          "dev_idle_timeout": limits["dev_idle_timeout"],
           "target_branch": target_branch,
           "create_if_missing": False,  # PREP já criou tudo
           "max_review_cycles": review_cycles,
@@ -1840,6 +1853,10 @@ nodes:
              "--dot-exec", tea_bin,
              "--dot-max-parallel", str(max_parallel),
              "--dot-session", session_name]
+      # O dev roda até duas vezes. Um dev_timeout maior alarga o limite do nó (54000 s) na mesma medida.
+      extra = 2 * (int(state.get("dev_timeout") or 7200) - 7200)
+      if extra > 0:
+          cmd += ["--dot-node-timeout", str(54000 + extra)]
       # build_waves já normalizou o valor: entrada ausente = ligado, None = desligado.
       # Aqui, só False desliga a fila.
       if state.get("integrate_in_flight") is False:
@@ -2049,6 +2066,9 @@ nodes:
              "--dot-exec", state.get("tea_bin"),
              "--dot-max-parallel", str(int(state.get("dot_max_parallel", 4))),
              "--dot-session", session]
+      extra = 2 * (int(state.get("dev_timeout") or 7200) - 7200)
+      if extra > 0:
+          cmd += ["--dot-node-timeout", str(54000 + extra)]
       try:
           proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True,
                                 timeout=int(state.get("dot_timeout", 86400)))
