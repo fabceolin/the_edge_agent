@@ -17,7 +17,7 @@ from the_edge_agent.bmad_epic_waves_batch_review import (
     parse_batch_review_report,
 )
 
-from test_bmad_epic_waves_batch_review import git, make_report
+from test_bmad_epic_waves_batch_review import git, make_report, run_node
 from test_bmad_epic_waves_integration_pass import (
     ALL_OK,
     CODEX,
@@ -357,3 +357,179 @@ def test_report_lists_the_findings_of_an_approved_story(h: Harness) -> None:
     text = Path(summary["report_path"]).read_text(encoding="utf-8")
     assert "## Achados que Não Bloquearam" in text and "Falta teste" in text
     assert "Nenhum achado CRITICAL, HIGH ou MEDIUM em aberto" not in text
+
+
+# ---------------------------------------------------------------------------
+# A finding outside the expected section or in another shape
+# ---------------------------------------------------------------------------
+
+CRITICAL = "### [CRITICAL] [111-2] Vazamento — `alpha.py:1`\nx"
+RENAMED = [
+    "### Achados Verificados", "# Achados Verificados", "**Achados Verificados**",
+    "## 2. Achados Verificados", "## Achados Encontrados", "## Achados (1)",
+    "## Achados Críticos", "## Problemas Encontrados", "## Verified issues", "## ⚠️ Achados",
+]
+
+
+@pytest.mark.parametrize("heading", RENAMED)
+def test_finding_below_a_renamed_heading_overrides_an_approved_row(heading: str) -> None:
+    text = make_report(OK_ROWS, CRITICAL).replace("## Achados Verificados", heading)
+    parsed = parse_batch_review_report(text, BATCH)
+    assert [f.severity for f in parsed.findings] == ["CRITICAL"]
+    assert parsed.verdicts[A].verdict == "CHANGES_REQUESTED"
+
+
+@pytest.mark.parametrize("heading", RENAMED[:1] + RENAMED[4:5])
+def test_critical_finding_below_a_renamed_heading_promotes_nothing(h: Harness, heading: str) -> None:
+    h.batch = lambda rnd, key: make_report(
+        [(SHORT[key], "APPROVED", 0, 0, 0, "ok")], CRITICAL.replace("111-2", SHORT[key])
+    ).replace("## Achados Verificados", heading)
+    summary = h.run(**ONE_ROUND)
+    assert summary["promoted_done"] == [] and len(summary["open_findings"]) == 3
+
+
+@pytest.mark.parametrize("line", [
+    "### Vazamento de segredo [HIGH]",
+    "### Vazamento (HIGH) — `alpha.py:1`",
+    "### Achado 1 — Vazamento\n- Severidade: HIGH",
+    "### [BLOCKER] [111-2] Vazamento",
+    "### F1 [HIGH] [111-2] Vazamento",
+    "### Achado A1: [HIGH] Vazamento",
+    "### Severity HIGH: Vazamento",
+    "- P1 HIGH: Vazamento",
+    "- **HIGH** vazamento no log `alpha.py:3`",
+    "- [ ] [HIGH] [111-2] Vazamento",
+    "a) [HIGH] Vazamento",
+    "| 111-2 | HIGH | Vazamento | alpha.py:1 |",
+    "- [HIGH] [111-2] Total: corrigido por índice errado",
+    "- [HIGH] [111-2] Path: resolved by the wrong tenant",
+    "- [HIGH] [111-2] Tenant: resolved in the wrong order",
+    "```x = 1```\n- [HIGH] [111-2] Vazamento\n```python\nA = 1\n```",
+    f"```python\n- [HIGH] [111-2] Vazamento\n{GOOD}",
+])
+def test_finding_in_another_shape_makes_the_answer_invalid(line: str) -> None:
+    for before in ("", GOOD):
+        parsed = parse(f"{before}{line}\n")
+        assert not parsed.is_valid, before
+
+
+def test_severity_field_belongs_to_the_finding_above_it() -> None:
+    assert not parse("- **Severidade:** HIGH\n").is_valid
+    assert parse(f"{GOOD}- **Severidade:** MEDIUM\n").is_valid
+
+
+@pytest.mark.parametrize("text", [
+    "- **[111-2 MEDIUM, runbook falha]** — Fixed on both sides: `docs/x.md:5` now runs first.\n",
+    "- [HIGH] [111-2] Segredo: corrigido em `alpha.py:1`.\n",
+    "- [HIGH] [111-2] Segredo: resolved in commit abc1234.\n",
+    "## Verificação dos Achados Anteriores\n- [HIGH] [111-2] Segredo no log\n",
+    "## Verificação do Fix (Round 2)\n- [HIGH] [111-2] Segredo no log\n",
+])
+def test_note_about_a_fixed_finding_stays_valid(text: str) -> None:
+    assert parse(text).is_clean
+
+
+@pytest.mark.parametrize("text", [
+    "## Verificação dos Achados Anteriores\n- [HIGH] [111-2] Segredo no log: ainda aberto\n",
+    "## Achados anteriores ainda abertos\n- [HIGH] [111-2] Segredo no log\n",
+])
+def test_earlier_finding_that_is_still_open_makes_the_answer_invalid(text: str) -> None:
+    assert not parse(text).is_valid
+
+
+# ---------------------------------------------------------------------------
+# The reviewed files must be the files of HEAD
+# ---------------------------------------------------------------------------
+
+
+def test_uncommitted_edit_at_the_start_halts_before_any_reviewer(h: Harness) -> None:
+    (h.repo / "alpha.py").write_text("A = 999\n", encoding="utf-8")
+    summary = h.run(test_command=f"touch {h.out.parent}/suite-ran")
+    assert summary["promoted_done"] == [] and summary["all_approved"] is False
+    assert "alpha.py" in summary["halt_reason"] and h.batches == h.passes == []
+    assert not (h.out.parent / "suite-ran").exists()
+
+
+def test_untracked_file_at_the_start_does_not_halt(h: Harness) -> None:
+    (h.repo / "notes.txt").write_text("x", encoding="utf-8")
+    summary = h.run()
+    assert sorted(summary["promoted_done"]) == [A, B, C]
+    assert summary["dirty_at_start"] == ["notes.txt"]
+
+
+def test_approval_of_uncommitted_files_is_not_reused_without_them(h: Harness) -> None:
+    options = dict(**ONE_ROUND, promote_approved=False)
+    (h.repo / "alpha.py").write_text("A = 999\n", encoding="utf-8")
+    h.run(**options)
+    h.run(**options)
+    assert (len(h.batches), len(h.passes)) == (3, 1)  # the same files: reused
+    git(h.repo, "checkout", "--", "alpha.py")
+    h.run(**ONE_ROUND)
+    assert (len(h.batches), len(h.passes)) == (6, 2)
+
+
+@pytest.mark.parametrize("defer", [True, False])
+def test_red_suite_promotes_nothing(h: Harness, defer: bool) -> None:
+    summary = h.run(**ONE_ROUND, defer_tests=defer, test_command="false")
+    assert summary["suite_green"] is False and summary["promoted_done"] == []
+
+
+# ---------------------------------------------------------------------------
+# Protections of the integration pass and of the provider answer
+# ---------------------------------------------------------------------------
+
+
+def test_provider_that_fails_with_a_complete_approval_promotes_nothing(h: Harness) -> None:
+    h.integration = lambda rnd, spec: (1, report(ALL_OK), "killed")
+    summary = h.run(**ONE_ROUND)
+    assert summary["promoted_done"] == [] and "integration pass failed" in summary["halt_reason"]
+
+
+@pytest.mark.parametrize("opened", [False, True])
+def test_pass_of_a_mutated_round_stays_pending(h: Harness, opened: bool) -> None:
+    if opened:
+        h.integration = lambda rnd, spec: (0, report(ALL_OK, finding(A, B)), "")
+        h.run(**ONE_ROUND)
+
+    def naughty(rnd, spec):
+        (h.repo / "alpha.py").write_text("A = 999\n", encoding="utf-8")
+        return 0, report(ALL_OK), ""
+
+    h.integration = naughty
+    h.run(**ONE_ROUND)
+    record = mod.load_run_metadata(h.out / mod.RUN_METADATA_NAME)
+    assert record["integration_pending"] is True
+    assert len(record["integration_open"]) == int(opened)
+    git(h.repo, "checkout", "--", "alpha.py")
+    h.passes.clear()
+    h.integration = lambda rnd, spec: (0, report(ALL_OK, finding(A, B)), "")
+    assert h.run(story_keys=[A], **ONE_ROUND)["promoted_done"] == []
+    assert len(h.passes) == 1
+
+
+def test_open_finding_reaches_the_pass_after_a_failed_pass(h: Harness) -> None:
+    h.integration = lambda rnd, spec: (0, report(ALL_OK, finding(A, B)), "")
+    h.run(**ONE_ROUND)
+    h.passes.clear()
+    h.batch = lambda rnd, key: (
+        make_report([(SHORT[A], "CHANGES_REQUESTED", 0, 1, 0, "x")], "### [HIGH] [111-2] Local — `a:1`\nx")
+        if (rnd, key) == (1, A) else approve(key)
+    )
+    h.integration = lambda rnd, spec: (1, "", "429") if rnd == 1 else (0, report(ALL_OK), "")
+    h.run()
+    assert [rnd for rnd, _, _ in h.passes] == [1, 2]
+    assert all("Schema divergente" in prompt for _, _, prompt in h.passes)
+
+
+def test_workflow_node_gives_the_run_base_to_the_pass(h: Harness, monkeypatch) -> None:
+    monkeypatch.setattr(
+        mod, "default_review_runner",
+        lambda spec, prompt, repo, batch, attempt, round_dir=None: h.review(spec, prompt, repo, batch, attempt),
+    )
+    result = run_node("bmad-epic-waves", "batch_review", {
+        "repo_path": str(h.repo), "epic_key": "epic-111", "review_mode": "batch_end",
+        "marked_review": [A, B, C], "merged_tips": h.tips, "run_base_head": h.base,
+        "batch_review_output_dir": str(h.out), "review_harness": "claude", "batch_review_max_stories": 1,
+    })
+    assert result["marked_done"] == [A, B, C]
+    assert f"{h.base[:12]}.." in h.passes[0][2]

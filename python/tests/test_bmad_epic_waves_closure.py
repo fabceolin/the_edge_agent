@@ -722,3 +722,60 @@ def test_multi_epic_prompt_lists_closed_and_open():
 def test_single_epic_prompt_is_unchanged():
     for case in json.loads(SNAPSHOT.read_text(encoding="utf-8")):
         assert render_prompt(case["state"]) == case["prompt"]
+
+
+# ---------------------------------------------------------------------------
+# A refused closure, and a document of another run
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("extra, final", [
+    ({"epics_flipped": ["epic-1", "epic-11"]}, "completed"),
+    ({"epics_flipped": ["epic-1"]}, "incomplete"),
+    ({"epics_flipped": [], "closure_note": "sem documento"}, "incomplete"),
+    ({"epics_flipped": [], "flip_epic_status": False}, "completed"),
+    ({"epics_flipped": [], "_run_retro": False}, "completed"),
+])
+def test_summary_is_complete_only_when_the_epics_closed(capsys, extra, final):
+    state = {"multi_epic": True, "all_done": True, "_run_retro": True,
+             "closed_epics": ["epic-1", "epic-11"], **extra}
+    assert run_node("summary", state)["final_status"] == final
+    assert ("ÉPICO CONCLUÍDO" in capsys.readouterr().out) is (final == "completed")
+
+
+@pytest.mark.parametrize("name, accepted", [
+    ("epics-1-11-retro-2027-01-01.md", True),
+    ("epics-1-11-retro.md", True),
+    ("epics-1-11-12-retro-2027-01-01.md", False),
+    ("epic-1-retro.md", False),
+    ("1-1-a.md", False),
+])
+def test_old_document_must_be_the_retrospective_of_these_epics(repo, name, accepted):
+    commit_file(repo, f"impl/{name}", "# x\n")
+    since = git(repo, "rev-parse", "HEAD")
+    rel, reason = resolve_retro_document(
+        repo, f"RETRO_DONE: impl/{name}", epic_key="epics-1-11", since=since)
+    assert bool(rel) is accepted and bool(reason) is not accepted
+
+
+def test_new_document_can_have_another_name_but_not_be_a_story(repo):
+    since = git(repo, "rev-parse", "HEAD")
+    for name, accepted in (("impl/geral-retro.md", True), ("impl/1-1-a.md", False)):
+        commit_file(repo, name, "# x\n")
+        rel, _ = resolve_retro_document(repo, f"RETRO_DONE: {name}", epic_key="epics-1-11", since=since)
+        assert bool(rel) is accepted
+
+
+def test_empty_document_is_refused(repo):
+    commit_file(repo, RETRO, "\n")
+    assert resolve_retro_document(repo, f"RETRO_DONE: {RETRO}")[0] == ""
+
+
+def test_story_file_as_document_closes_no_epic(repo):
+    commit_file(repo, "impl/1-1-a.md", "# story\n")
+    state = after_verify(repo)
+    state.update(run_node("decide_retro", state))
+    assert state["retro_base_head"] == git(repo, "rev-parse", "HEAD")
+    state["retro_output"] = {"content": "RETRO_DONE: impl/1-1-a.md"}
+    assert run_node("close_epics", state)["epics_flipped"] == []
+    assert statuses(repo)["epic-1"] == "in-progress"

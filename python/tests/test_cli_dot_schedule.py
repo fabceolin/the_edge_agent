@@ -219,6 +219,17 @@ def test_ready_honours_start_from(dot_run):
     assert "Nodes: 1/1 succeeded, 1 skipped" in result.output
 
 
+@needs_tmux
+def test_ready_honours_start_step(dot_run):
+    result = dot_run.run(
+        [dot_run.node("A"), dot_run.node("B"), dot_run.node("C"), "A -> C;", "B -> C;"],
+        "--dot-schedule", "ready", "--dot-start-step", "2",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert dot_run.events == ["B start", "B end", "C start", "C end"]
+
+
 def test_dry_run_prints_schedule(tmp_path):
     result = DotRun(tmp_path, "unused").run(
         ['A [label="A" shape=box command="true"];'],

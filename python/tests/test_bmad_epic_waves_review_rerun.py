@@ -354,6 +354,14 @@ def test_rerun_command_carries_the_disabled_pass_and_no_promote(h: Harness) -> N
         ("make test --token hunter2", "hunter2"),
         ("DATABASE_URL=postgres://u:hunter2@h/db make test", "hunter2"),
         ("curl -H 'Authorization: Bearer hunter2' && make test", "hunter2"),
+        ("PASS=hunter2 make test", "hunter2"),
+        ("OPENAI_KEY=hunter2 make test", "hunter2"),
+        ("MYSQL_PWD=hunter2 make test", "hunter2"),
+        ("curl -su admin:hunter2 http://h; curl -u admin:hunter2 http://h && make test", "-u admin:hunter2"),
+        ("curl -H 'Cookie: sessionid=hunter2' http://h && make test", "hunter2"),
+        ("git clone https://hunter2hunter2@h/x && make test", "hunter2"),
+        ("echo glpat-hunter2hunter2hunter2 && make test", "hunter2"),
+        ("echo gho_hunter2hunter2hunter2 && make test", "hunter2"),
     ],
 )
 def test_rerun_command_has_no_secret_and_must_be_completed(
@@ -367,6 +375,28 @@ def test_rerun_command_has_no_secret_and_must_be_completed(
     assert mod.main(shlex.split(text)[3:]) == 2
     assert "REDACTED" in capsys.readouterr().err
     assert h.batches == []
+
+
+@pytest.mark.parametrize("option", ["fix_command", "providers", "fallback_providers"])
+def test_rerun_command_redacts_the_agent_commands(h: Harness, capsys, option: str) -> None:
+    command = "env ANTHROPIC_API_KEY=hunter2 claude"
+    value = command if option == "fix_command" else [mod.ProviderSpec("claude", "m", command=command)]
+    text = mod.render_rerun_command(
+        BatchReviewConfig(repo_path=str(h.repo), story_keys=[A], **{option: value}), h.out, [A]
+    )
+    assert "hunter2" not in text
+    assert mod.main(shlex.split(text)[3:]) == 2
+    assert "REDACTED" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", [
+    'curl -H "Authorization: Bearer $TOKEN" http://h',
+    "docker run -u 1000:1000 app pytest",
+    "curl -u $USER:$PW http://h",
+    "PWD=/x make test",
+])
+def test_ordinary_command_is_not_redacted(command: str) -> None:
+    assert mod._redact_secrets(command) == command
 
 
 def test_reference_to_a_variable_is_not_a_secret(h: Harness) -> None:

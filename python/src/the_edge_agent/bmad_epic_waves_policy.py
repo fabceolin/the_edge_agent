@@ -15,6 +15,23 @@ REVIEW_MODES = ("per_story", "batch_end")
 _PER_STORY_FIELDS = ("max_review_cycles", "review_handoff")
 
 
+def parse_flag(value: Any, default: bool, name: str) -> bool:
+    """Lê um booleano da entrada. ``None`` e texto vazio contam como ausentes.
+
+    ``bool("false")`` é verdadeiro, então um texto só vale quando é reconhecido.
+    """
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "sim"):
+            return True
+        if text in ("false", "0", "no", "não", "nao"):
+            return False
+        if text:
+            raise ValueError(f"{name} inválido: {value!r}; use true ou false")
+        return default
+    return default if value is None else bool(value)
+
+
 @dataclass(frozen=True)
 class ReviewPolicy:
     review_mode: str
@@ -48,6 +65,5 @@ def resolve_review_policy(state: Mapping[str, Any]) -> ReviewPolicy:
         mode = "batch_end"
         reason = "padrão: review no fim do épico"
 
-    defer = state.get("defer_tests")
-    defer_tests = mode == "batch_end" if defer is None else bool(defer)
+    defer_tests = parse_flag(state.get("defer_tests"), mode == "batch_end", "defer_tests")
     return ReviewPolicy(mode, defer_tests, reason, ignored)

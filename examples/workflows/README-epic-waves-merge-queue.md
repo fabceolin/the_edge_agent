@@ -1,5 +1,9 @@
 # Fila de merge do bmad-epic-waves
 
+> **Documento histórico, de 2026-08-17.** Hoje uma story começa quando as dependências dela terminam, sem
+> barreira entre ondas, e o review padrão roda no fim do épico, depois do merge. O comportamento atual está em
+> [`docs/guides/bmad-epic-waves-batch-review.md`](../../docs/guides/bmad-epic-waves-batch-review.md).
+
 Relatório do desenvolvimento da fila de merge no port tea do `bmad-epic-waves`, escrito
 **antes da primeira rodada real**. Serve para duas coisas: entender o que mudou sem reler
 1.900 linhas de YAML, e diagnosticar rápido o que aparecer na rodada.

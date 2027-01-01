@@ -67,7 +67,7 @@ TEA_BIN=/home/ubuntu/src/the_edge_agent/.venv/bin/tea TEA_SHELL_VERBOSE=1 \
 --fail-on-state 'final_status=incomplete'
 ```
 
-Uma execução que para antes, por exemplo sem o lock, tem outro `final_status` e ainda sai com 0. Só `completed` significa épico completo.
+Uma execução que para antes, por exemplo sem o lock, tem outro `final_status` e ainda sai com 0. Só `completed` significa épico completo. Com vários épicos, uma recusa do fechamento resulta em `incomplete`.
 
 O fallback é opcional e não tem valor padrão. Sem ele, uma falha do único revisor deixa o lote com veredito `ERROR`.
 
@@ -121,7 +121,7 @@ flowchart TD
 - Com `auto_model` ligado, o workflow repete cada story que falhou uma vez, na rota de modelo seguinte. Uma story sem classificação, ou já na rota mais alta, não tem repetição.
 - As stories bloqueadas não voltam na mesma execução, mesmo quando a repetição resolve a falha. Elas rodam na próxima.
 - Antes da repetição, o workflow salva o trabalho da tentativa no branch `attempt/<key>/<sha>`, com os arquivos não commitados. Se não consegue salvar, ele não limpa a worktree nem repete a story. Arquivos ignorados pelo git não são salvos.
-- O resumo separa as stories que falharam, as bloqueadas por uma dependência e os conflitos de merge.
+- O resumo separa as stories que falharam, as bloqueadas por uma dependência, as que não começaram e os conflitos de merge.
 - Com `stop_on_wave_failure: true`, nenhuma story nova começa depois da primeira falha. As ativas terminam.
 
 ### Worktree de uma execução anterior
@@ -220,7 +220,9 @@ A CLI procura o registro que contém essas stories. Se houver mais de um, ela pe
 
 O código de saída é `0` com tudo aprovado, `1` com pendências e `2` com argumentos ou registro inválidos.
 
-Se o review começa com arquivos não commitados, o relatório lista os caminhos em uma linha no início.
+Se o review começa com arquivos não commitados, o relatório lista os caminhos em uma linha no início. Uma edição não commitada em um arquivo versionado interrompe o review antes do primeiro revisor. Um arquivo novo, fora do git, não interrompe.
+
+O leitor procura achados no relatório inteiro, não só em `## Achados Verificados`. Um achado em formato desconhecido invalida a resposta, e o workflow chama o próximo provedor.
 
 Um lote é reaproveitado quando a repetição usa o mesmo diretório, a mesma rodada e o mesmo `HEAD`, e só se todas as condições valem:
 
@@ -287,7 +289,7 @@ Com vários épicos, o review final também não pode ter sido interrompido. O r
 | Um épico | Uma retrospectiva do épico | O agente da retrospectiva |
 | Vários épicos | **Uma** retrospectiva geral, com uma seção por épico e as pendências dos abertos | O código, só para os épicos completos |
 
-Com vários épicos, o código confere antes se o documento está commitado e se nenhum status da execução mudou. Se algo falhar, nenhum épico fecha, e o resumo informa o motivo e o próximo `arg`.
+Com vários épicos, o código confere antes se o documento está commitado, se é a retrospectiva desta execução e se nenhum status da execução mudou. Se algo falhar, nenhum épico fecha, e o resumo informa o motivo e o próximo `arg`.
 
 Pontos de atenção:
 
@@ -322,7 +324,7 @@ O cabeçalho do YAML lista todas as entradas. Esta tabela cobre o review e o age
 | Parâmetro | Padrão | Descrição |
 | --- | --- | --- |
 | `review_mode` | `"batch_end"` | `"batch_end"` revisa no fim. `"per_story"` revisa dentro de cada worktree. |
-| `defer_tests` | conforme `review_mode` | Adia a suíte completa para o fim. |
+| `defer_tests` | conforme `review_mode` | `true`: as stories não rodam a suíte completa. Nos dois casos, `test_command` roda no `HEAD` integrado antes do review final. |
 | `max_review_cycles` | `3` em `per_story` | Ciclos de review por story. `0` desliga o review. Em `batch_end` explícito, é ignorado com aviso. |
 | `review_handoff` | `manual` até 1 ciclo, `block` acima | `block` não integra a story sem aprovação. `manual` integra com status `review`. |
 | `dot_max_parallel` | `4` | Stories ativas ao mesmo tempo. |
